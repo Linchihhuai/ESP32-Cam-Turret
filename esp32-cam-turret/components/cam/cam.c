@@ -4,18 +4,14 @@
 
 static const char *TAG = "turret_cam";
 static bool initialized;
-static bool initialization_attempted;
 static esp_err_t initialization_result = ESP_OK;
 
 esp_err_t turret_camera_init(void)
 {
-    if (initialized) {
+    if (initialized)
+    {
         return ESP_OK;
     }
-    if (initialization_attempted) {
-        return initialization_result;
-    }
-    initialization_attempted = true;
 
     const camera_config_t config = {
         .pin_pwdn = CONFIG_CAM_PIN_PWDN,
@@ -34,25 +30,28 @@ esp_err_t turret_camera_init(void)
         .pin_vsync = CONFIG_CAM_PIN_VSYNC,
         .pin_href = CONFIG_CAM_PIN_HREF,
         .pin_pclk = CONFIG_CAM_PIN_PCLK,
-        .xclk_freq_hz = 10000000,
+        .xclk_freq_hz = 20000000,
         .ledc_timer = LEDC_TIMER_1,
         .ledc_channel = LEDC_CHANNEL_1,
         .pixel_format = PIXFORMAT_JPEG,
-        .frame_size = FRAMESIZE_VGA,
+        .frame_size = FRAMESIZE_QVGA,
+        // Preserve useful hand/body detail instead of maximizing compression.
         .jpeg_quality = 12,
-        .fb_count = 1,
-        .grab_mode = CAMERA_GRAB_WHEN_EMPTY,
+        .fb_count = 2,
+        .grab_mode = CAMERA_GRAB_LATEST,
         .fb_location = CAMERA_FB_IN_PSRAM,
     };
 
     initialization_result = esp_camera_init(&config);
-    if (initialization_result != ESP_OK) {
+    if (initialization_result != ESP_OK)
+    {
         ESP_LOGE(TAG, "Camera initialization failed: %s", esp_err_to_name(initialization_result));
         return initialization_result;
     }
 
     initialized = true;
-    ESP_LOGI(TAG, "OV5640 camera initialized at VGA JPEG, 10 MHz XCLK");
+    ESP_LOGI(TAG, "OV5640 ready: QVGA 320x240 JPEG quality 18, 20 MHz XCLK, two latest-frame buffers");
+    ESP_LOGI(TAG, "Direct PSRAM DMA: %s", esp_camera_get_psram_mode() ? "enabled" : "disabled");
     return initialization_result;
 }
 
@@ -61,9 +60,25 @@ bool turret_camera_is_ready(void)
     return initialized;
 }
 
+void turret_camera_reset(void)
+{
+    if (initialized)
+    {
+        const esp_err_t err = esp_camera_deinit();
+        if (err != ESP_OK)
+        {
+            ESP_LOGW(TAG, "Camera deinitialization failed: %s", esp_err_to_name(err));
+            return;
+        }
+    }
+    initialized = false;
+    initialization_result = ESP_OK;
+}
+
 camera_fb_t *turret_camera_acquire_frame(void)
 {
-    if (!initialized) {
+    if (!initialized)
+    {
         return NULL;
     }
     return esp_camera_fb_get();
@@ -71,7 +86,8 @@ camera_fb_t *turret_camera_acquire_frame(void)
 
 void turret_camera_return_frame(camera_fb_t *frame)
 {
-    if (frame != NULL) {
+    if (frame != NULL)
+    {
         esp_camera_fb_return(frame);
     }
 }

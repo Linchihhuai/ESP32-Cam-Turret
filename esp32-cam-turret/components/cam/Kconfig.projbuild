@@ -1,10 +1,10 @@
 menu "Turret camera"
 
 config CAM_ENABLE
-    bool "Enable OV5640 camera and MJPEG stream"
+    bool "Enable OV5640 camera preview"
     default n
     help
-        Enable camera initialization and the MJPEG stream. Leave disabled to
+        Enable camera initialization and the JPEG preview server. Leave disabled to
         run the control webpage and servo without starting the camera.
 
 config CAM_CAPTURE_TEST
@@ -13,7 +13,7 @@ config CAM_CAPTURE_TEST
     default n
     help
         Initialize the camera and attempt three frame captures without starting
-        Wi-Fi, the control webpage, or the MJPEG server.
+        Wi-Fi, the control webpage, or the camera preview server.
 
 config CAM_PIN_XCLK
     int "Camera XCLK GPIO"

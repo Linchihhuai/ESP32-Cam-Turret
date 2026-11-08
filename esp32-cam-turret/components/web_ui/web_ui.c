@@ -14,26 +14,36 @@
 #include "esp_netif.h"
 #include "esp_netif_ip_addr.h"
 #include "esp_wifi.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/timers.h"
+#include "freertos/semphr.h"
+#include "lwip/sockets.h"
 #include "servo.h"
 
 #define REQUEST_BODY_MAX_LENGTH 64
-#define BASE_COMMAND_TIMEOUT_MS 700
+#define BASE_MAX_RUN_MS 10000
 #if CONFIG_CAM_ENABLE
 #include "cam.h"
-#define STREAM_HTTP_PORT 81
-#define STREAM_BOUNDARY "turret-frame-boundary"
+#define CAMERA_HTTP_PORT 81
+#define CAMERA_YIELD_US 1000
+#define CAMERA_STREAM_ID_MAX 40
+#define CAMERA_STREAM_BOUNDARY "turret-camera-frame"
 #endif
 
 static const char *TAG = "turret_web";
 static httpd_handle_t server;
 static TimerHandle_t base_command_timer;
+static SemaphoreHandle_t base_control_mutex;
+static int controller_fd = -1;
+static uint32_t controller_generation;
+static bool base_motion_running;
+static TickType_t base_motion_started_at;
+static uint32_t base_motion_generation;
 #if CONFIG_CAM_ENABLE
-static httpd_handle_t stream_server;
-static const char *STREAM_CONTENT_TYPE = "multipart/x-mixed-replace;boundary=" STREAM_BOUNDARY;
-static const char *STREAM_PART_BOUNDARY = "\r\n--" STREAM_BOUNDARY "\r\n";
-static const char *STREAM_PART_HEADER = "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
+static httpd_handle_t camera_server;
+static SemaphoreHandle_t camera_frame_ready;
+static esp_timer_handle_t camera_frame_timer;
 #endif
 
 extern const uint8_t index_html_gz_start[] asm("_binary_index_html_gz_start");
@@ -59,38 +69,102 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
     }
 }
 
+// Short HTTP requests must not occupy the slots needed by the control socket.
+static esp_err_t finish_http_response(httpd_req_t *request, esp_err_t result)
+{
+    if (result != ESP_OK) return result;
+    return httpd_sess_trigger_close(request->handle, httpd_req_to_sockfd(request));
+}
+
 static esp_err_t index_handler(httpd_req_t *request)
 {
-    ESP_LOGI(TAG, "Serving control page");
     ESP_RETURN_ON_ERROR(httpd_resp_set_type(request, "text/html; charset=utf-8"),
                         TAG, "Failed to set control page content type");
     ESP_RETURN_ON_ERROR(httpd_resp_set_hdr(request, "Content-Encoding", "gzip"),
                         TAG, "Failed to set control page compression header");
+    ESP_RETURN_ON_ERROR(httpd_resp_set_hdr(request, "Cache-Control", "no-store"),
+                        TAG, "Failed to set control page cache header");
+    ESP_RETURN_ON_ERROR(httpd_resp_set_hdr(request, "Connection", "close"),
+                        TAG, "Failed to set page connection header");
     const size_t page_length = (size_t)(index_html_gz_end - index_html_gz_start);
-    const esp_err_t err = httpd_resp_send(request, (const char *)index_html_gz_start, page_length);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Failed to send control page: %s", esp_err_to_name(err));
-    }
-    return err;
+    return finish_http_response(request,
+        httpd_resp_send(request, (const char *)index_html_gz_start, page_length));
 }
 
 static esp_err_t send_error(httpd_req_t *request, const char *status, const char *message)
 {
     httpd_resp_set_status(request, status);
     httpd_resp_set_type(request, "application/json");
-    return httpd_resp_sendstr(request, message);
+    httpd_resp_set_hdr(request, "Connection", "close");
+    return finish_http_response(request, httpd_resp_sendstr(request, message));
+}
+
+// Call with base_control_mutex held; never hold it while sending network data.
+static esp_err_t stop_base_locked(void)
+{
+    const esp_err_t err = servo_set_speed(0);
+    base_motion_running = false;
+    base_motion_generation++;
+    if (xTimerStop(base_command_timer, pdMS_TO_TICKS(10)) != pdPASS) {
+        ESP_LOGW(TAG, "Could not cancel inactive base motion limit timer");
+    }
+    return err;
+}
+
+typedef struct {
+    int fd;
+    uint32_t generation;
+} base_limit_notice_t;
+
+static void notify_base_limit(void *arg)
+{
+    base_limit_notice_t *notice = arg;
+    xSemaphoreTake(base_control_mutex, portMAX_DELAY);
+    const bool current = controller_fd == notice->fd &&
+                         base_motion_generation == notice->generation;
+    xSemaphoreGive(base_control_mutex);
+    if (current && httpd_ws_get_fd_info(server, notice->fd) == HTTPD_WS_CLIENT_WEBSOCKET) {
+        const char *message = "{\"speed\":0,\"reason\":\"motion_limit\"}";
+        httpd_ws_frame_t frame = {
+            .type = HTTPD_WS_TYPE_TEXT,
+            .payload = (uint8_t *)message,
+            .len = strlen(message),
+        };
+        if (httpd_ws_send_frame_async(server, notice->fd, &frame) != ESP_OK) {
+            httpd_sess_trigger_close(server, notice->fd);
+        }
+    }
+    free(notice);
 }
 
 static void base_command_timeout_callback(TimerHandle_t timer)
 {
     (void)timer;
-    const esp_err_t err = servo_set_speed(0);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to stop base servo after command timeout: %s", esp_err_to_name(err));
+    xSemaphoreTake(base_control_mutex, portMAX_DELAY);
+    // Ignore an old expiry if a newer press has already armed a fresh limit.
+    if (!base_motion_running ||
+        (TickType_t)(xTaskGetTickCount() - base_motion_started_at) < pdMS_TO_TICKS(BASE_MAX_RUN_MS)) {
+        xSemaphoreGive(base_control_mutex);
         return;
     }
-
-    ESP_LOGW(TAG, "Base command timed out; servo stopped");
+    const esp_err_t err = servo_set_speed(0);
+    base_motion_running = false;
+    base_motion_generation++;
+    const int fd = controller_fd;
+    const uint32_t generation = base_motion_generation;
+    xSemaphoreGive(base_control_mutex);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to stop base at motion limit: %s", esp_err_to_name(err));
+        return;
+    }
+    ESP_LOGI(TAG, "Base stopped at 10-second motion limit; release and press again");
+    if (fd >= 0) {
+        base_limit_notice_t *notice = malloc(sizeof(*notice));
+        if (notice != NULL) {
+            *notice = (base_limit_notice_t){ .fd = fd, .generation = generation };
+            if (httpd_queue_work(server, notify_base_limit, notice) != ESP_OK) free(notice);
+        }
+    }
 }
 
 static esp_err_t get_base_handler(httpd_req_t *request)
@@ -109,145 +183,369 @@ static esp_err_t get_base_handler(httpd_req_t *request)
     }
 
     httpd_resp_set_type(request, "application/json");
-    return httpd_resp_send(request, response, response_length);
+    httpd_resp_set_hdr(request, "Connection", "close");
+    return finish_http_response(request, httpd_resp_send(request, response, response_length));
 }
 
-static esp_err_t set_base_handler(httpd_req_t *request)
+static esp_err_t send_control_message(httpd_req_t *request, const char *message)
 {
-    if (request->content_len == 0 || request->content_len > REQUEST_BODY_MAX_LENGTH) {
-        return send_error(request, "400 Bad Request", "{\"error\":\"Expected a small body containing a speed command.\"}");
-    }
+    httpd_ws_frame_t frame = {
+        .type = HTTPD_WS_TYPE_TEXT,
+        .payload = (uint8_t *)message,
+        .len = strlen(message),
+    };
+    return httpd_ws_send_frame(request, &frame);
+}
 
-    char body[REQUEST_BODY_MAX_LENGTH + 1];
-    size_t received = 0;
-    while (received < request->content_len) {
-        const int result = httpd_req_recv(request, body + received, request->content_len - received);
-        if (result <= 0) {
-            return send_error(request, "400 Bad Request", "{\"error\":\"Could not read request body.\"}");
+static esp_err_t http_socket_open(httpd_handle_t handle, int fd)
+{
+    (void)handle;
+    const int enabled = 1;
+    if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled)) != 0) {
+        ESP_LOGE(TAG, "Could not enable TCP_NODELAY on HTTP socket");
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+static void control_socket_close(httpd_handle_t handle, int fd)
+{
+    (void)handle;
+    xSemaphoreTake(base_control_mutex, portMAX_DELAY);
+    if (controller_fd == fd) {
+        controller_fd = -1;
+        controller_generation++;
+        const esp_err_t err = stop_base_locked();
+        if (err != ESP_OK) ESP_LOGE(TAG, "Could not stop disconnected controller: %s", esp_err_to_name(err));
+    }
+    xSemaphoreGive(base_control_mutex);
+    close(fd);
+}
+
+static esp_err_t control_handler(httpd_req_t *request)
+{
+    const int fd = httpd_req_to_sockfd(request);
+    if (request->method == HTTP_GET) {
+        if (httpd_ws_get_fd_info(request->handle, fd) != HTTPD_WS_CLIENT_WEBSOCKET) {
+            return send_error(request, "400 Bad Request", "{\"error\":\"WebSocket connection required.\"}");
         }
-        received += (size_t)result;
+        xSemaphoreTake(base_control_mutex, portMAX_DELAY);
+        const int previous_fd = controller_fd;
+        const esp_err_t err = stop_base_locked();
+        controller_fd = err == ESP_OK ? fd : -1;
+        controller_generation++;
+        xSemaphoreGive(base_control_mutex);
+        if (previous_fd >= 0 && previous_fd != fd) {
+            // A replaced page must not reconnect forever and steal control back.
+            const uint8_t close_message[] = {0x03, 0xf0, 'C', 'o', 'n', 't', 'r', 'o', 'l',
+                                             ' ', 't', 'a', 'k', 'e', 'n', ' ', 'o', 'v', 'e', 'r'};
+            httpd_ws_frame_t close_frame = {
+                .type = HTTPD_WS_TYPE_CLOSE,
+                .payload = (uint8_t *)close_message,
+                .len = sizeof(close_message),
+            };
+            httpd_ws_send_frame_async(server, previous_fd, &close_frame);
+            httpd_sess_trigger_close(server, previous_fd);
+        }
+        if (err != ESP_OK) return ESP_FAIL;
+        return send_control_message(request, "{\"speed\":0}");
     }
-    body[received] = '\0';
 
+    httpd_ws_frame_t frame = {0};
+    ESP_RETURN_ON_ERROR(httpd_ws_recv_frame(request, &frame, 0), TAG, "Could not read control frame");
+    if (frame.type != HTTPD_WS_TYPE_TEXT || !frame.final ||
+        frame.len == 0 || frame.len > REQUEST_BODY_MAX_LENGTH) {
+        send_control_message(request, "{\"error\":\"Expected one small text speed command.\"}");
+        return ESP_FAIL;
+    }
+    uint8_t body[REQUEST_BODY_MAX_LENGTH + 1];
+    frame.payload = body;
+    ESP_RETURN_ON_ERROR(httpd_ws_recv_frame(request, &frame, REQUEST_BODY_MAX_LENGTH),
+                        TAG, "Could not read control command");
+    body[frame.len] = '\0';
     errno = 0;
     char *end = NULL;
-    const long requested_speed = strtol(body, &end, 10);
-    if (end == body || errno == ERANGE || *end != '\0' || requested_speed < -100 || requested_speed > 100) {
-        return send_error(request, "400 Bad Request", "{\"error\":\"Speed must be a whole number from -100 to 100.\"}");
+    const long speed = strtol((const char *)body, &end, 10);
+    if (end == (char *)body || errno == ERANGE || end != (char *)body + frame.len ||
+        speed < -100 || speed > 100) {
+        return send_control_message(request, "{\"error\":\"Speed must be a whole number from -100 to 100.\"}");
     }
 
+    xSemaphoreTake(base_control_mutex, portMAX_DELAY);
+    if (controller_fd != fd) {
+        xSemaphoreGive(base_control_mutex);
+        return ESP_FAIL;
+    }
     int current_speed;
     esp_err_t err = servo_get_speed(&current_speed);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to read current base servo speed: %s", esp_err_to_name(err));
-        return send_error(request, "500 Internal Server Error", "{\"error\":\"Base servo state could not be read.\"}");
-    }
-
-    err = servo_set_speed((int)requested_speed);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to set base servo speed to %ld%%: %s",
-                 requested_speed, esp_err_to_name(err));
-        return send_error(request, "500 Internal Server Error", "{\"error\":\"Base servo could not be updated.\"}");
-    }
-    if (requested_speed != current_speed) {
-        ESP_LOGI(TAG, "Base servo command: %ld%%", requested_speed);
-    }
-
-    if (requested_speed == 0) {
-        if (xTimerStop(base_command_timer, pdMS_TO_TICKS(10)) != pdPASS) {
-            ESP_LOGE(TAG, "Failed to stop base command timeout timer");
-            return send_error(request, "500 Internal Server Error", "{\"error\":\"Could not stop base command timer.\"}");
+    if (err == ESP_OK && speed == 0) {
+        err = stop_base_locked();
+    } else if (err == ESP_OK && speed != current_speed) {
+        err = servo_set_speed((int)speed);
+        if (err == ESP_OK) {
+            base_motion_running = true;
+            base_motion_started_at = xTaskGetTickCount();
+            base_motion_generation++;
+            if (xTimerChangePeriod(base_command_timer, pdMS_TO_TICKS(BASE_MAX_RUN_MS),
+                                   pdMS_TO_TICKS(10)) != pdPASS) {
+                stop_base_locked();
+                err = ESP_FAIL;
+            }
         }
-    } else if (xTimerChangePeriod(base_command_timer,
-                                  pdMS_TO_TICKS(BASE_COMMAND_TIMEOUT_MS),
-                                  pdMS_TO_TICKS(10)) != pdPASS) {
-        const esp_err_t stop_err = servo_set_speed(0);
-        if (stop_err != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to stop base servo after timer error: %s", esp_err_to_name(stop_err));
-        }
-        ESP_LOGE(TAG, "Failed to refresh base command timeout timer");
-        return send_error(request, "500 Internal Server Error", "{\"error\":\"Could not refresh base command timer.\"}");
     }
-
+    xSemaphoreGive(base_control_mutex);
+    if (err != ESP_OK) {
+        return send_control_message(request, "{\"error\":\"Could not apply base speed.\"}");
+    }
+    if (speed != current_speed) ESP_LOGI(TAG, "Base speed: %ld%%", speed);
     char response[32];
-    const int response_length = snprintf(response, sizeof(response), "{\"speed\":%ld}", requested_speed);
-    if (response_length < 0 || (size_t)response_length >= sizeof(response)) {
-        return send_error(request, "500 Internal Server Error", "{\"error\":\"Failed to format base command.\"}");
-    }
-
-    ESP_LOGD(TAG, "Base servo speed command: %ld%%", requested_speed);
-    httpd_resp_set_type(request, "application/json");
-    return httpd_resp_send(request, response, response_length);
+    snprintf(response, sizeof(response), "{\"speed\":%ld}", speed);
+    return send_control_message(request, response);
 }
 
 #if CONFIG_CAM_ENABLE
+// This pair belongs to the camera server for the firmware lifetime. A separate
+// semaphore avoids interfering with notifications used internally by networking.
+static void camera_frame_timer_callback(void *arg)
+{
+    (void)arg;
+    xSemaphoreGive(camera_frame_ready);
+}
+
+static esp_err_t camera_pacing_init(void)
+{
+    if (camera_frame_timer != NULL) return ESP_OK;
+    camera_frame_ready = xSemaphoreCreateBinary();
+    if (camera_frame_ready == NULL) return ESP_ERR_NO_MEM;
+    const esp_timer_create_args_t timer_args = {
+        .callback = camera_frame_timer_callback,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "camera_frame",
+    };
+    const esp_err_t err = esp_timer_create(&timer_args, &camera_frame_timer);
+    if (err != ESP_OK) {
+        vSemaphoreDelete(camera_frame_ready);
+        camera_frame_ready = NULL;
+    }
+    return err;
+}
+
+static esp_err_t camera_yield(void)
+{
+    // Capture and send at the available rate, while giving lower-priority tasks,
+    // including the motor safety timer daemon, a short runnable interval.
+    // A timer avoids imposing the full 10 ms RTOS tick on every frame.
+    // The single camera handler starts a new alarm only after consuming the last.
+    (void)xSemaphoreTake(camera_frame_ready, 0);
+    const esp_err_t err = esp_timer_start_once(camera_frame_timer, CAMERA_YIELD_US);
+    if (err != ESP_OK) return err;
+    return xSemaphoreTake(camera_frame_ready, portMAX_DELAY) == pdTRUE ? ESP_OK : ESP_FAIL;
+}
+
+typedef struct {
+    int fd;
+    uint32_t generation;
+    char message[192];
+} camera_notice_t;
+
+static void notify_camera(void *arg)
+{
+    camera_notice_t *notice = arg;
+    xSemaphoreTake(base_control_mutex, portMAX_DELAY);
+    const bool current = controller_fd == notice->fd &&
+                         controller_generation == notice->generation;
+    xSemaphoreGive(base_control_mutex);
+    if (current && httpd_ws_get_fd_info(server, notice->fd) == HTTPD_WS_CLIENT_WEBSOCKET) {
+        httpd_ws_frame_t frame = {
+            .type = HTTPD_WS_TYPE_TEXT,
+            .payload = (uint8_t *)notice->message,
+            .len = strlen(notice->message),
+        };
+        if (httpd_ws_send_frame_async(server, notice->fd, &frame) != ESP_OK) {
+            httpd_sess_trigger_close(server, notice->fd);
+        }
+    }
+    free(notice);
+}
+
+// Called by the camera task; all WebSocket writes run on the control server task.
+static void queue_camera_notice(const char *id, bool ended, double fps, unsigned age_ms, double capture_ms)
+{
+    camera_notice_t *notice = malloc(sizeof(*notice));
+    if (notice == NULL) return;
+    xSemaphoreTake(base_control_mutex, portMAX_DELAY);
+    notice->fd = controller_fd;
+    notice->generation = controller_generation;
+    xSemaphoreGive(base_control_mutex);
+    if (notice->fd < 0) {
+        free(notice);
+        return;
+    }
+    if (ended) {
+        snprintf(notice->message, sizeof(notice->message),
+                 "{\"camera\":\"ended\",\"id\":\"%s\"}", id);
+    } else {
+        snprintf(notice->message, sizeof(notice->message),
+                 "{\"camera\":\"stats\",\"id\":\"%s\",\"fps\":%.1f,\"frame_age_ms\":%u,\"capture_ms\":%.1f}",
+                 id, fps, age_ms, capture_ms);
+    }
+    if (httpd_queue_work(server, notify_camera, notice) != ESP_OK) free(notice);
+}
+
+static bool camera_stream_id(httpd_req_t *request, char id[CAMERA_STREAM_ID_MAX + 1])
+{
+    char query[96];
+    if (httpd_req_get_url_query_str(request, query, sizeof(query)) != ESP_OK ||
+        httpd_query_key_value(query, "id", id, CAMERA_STREAM_ID_MAX + 1) != ESP_OK ||
+        id[0] == '\0') return false;
+    // IDs appear in JSON notices; accept only unescaped URL-safe characters.
+    for (const char *p = id; *p != '\0'; p++) {
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+              (*p >= '0' && *p <= '9') || *p == '_' || *p == '-')) return false;
+    }
+    return true;
+}
+
+static bool valid_camera_jpeg(const camera_fb_t *frame)
+{
+    return frame != NULL && frame->format == PIXFORMAT_JPEG && frame->len >= 4 &&
+           frame->buf[0] == 0xff && frame->buf[1] == 0xd8 &&
+           frame->buf[frame->len - 2] == 0xff && frame->buf[frame->len - 1] == 0xd9;
+}
+
 static esp_err_t camera_stream_handler(httpd_req_t *request)
 {
-    if (!turret_camera_is_ready()) {
-        const esp_err_t init_err = turret_camera_init();
-        if (init_err != ESP_OK) {
-            httpd_resp_set_status(request, "503 Service Unavailable");
-            httpd_resp_set_type(request, "text/plain");
-            ESP_LOGW(TAG, "Camera stream request failed during initialization: %s",
-                     esp_err_to_name(init_err));
-            return httpd_resp_sendstr(request, "Camera is unavailable; control page is unaffected.");
-        }
+    // The page uses port 80 and video uses port 81. Permit browser AI to read
+    // video pixels when the image element opts into anonymous CORS.
+    ESP_RETURN_ON_ERROR(httpd_resp_set_hdr(request, "Access-Control-Allow-Origin", "*"),
+                        TAG, "Failed to set camera CORS header");
+    char id[CAMERA_STREAM_ID_MAX + 1];
+    if (!camera_stream_id(request, id)) {
+        return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Expected a URL-safe stream id (1-40 characters)");
+    }
+    if (!turret_camera_is_ready() && turret_camera_init() != ESP_OK) {
+        const esp_err_t err = httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                                "Camera initialization failed");
+        queue_camera_notice(id, true, 0, 0, 0);
+        return err;
     }
 
-    ESP_RETURN_ON_ERROR(httpd_resp_set_type(request, STREAM_CONTENT_TYPE),
-                        TAG, "Failed to set camera stream content type");
-    ESP_RETURN_ON_ERROR(httpd_resp_set_hdr(request, "Cache-Control", "no-store"),
-                        TAG, "Failed to set camera stream cache header");
+    esp_err_t err = httpd_resp_set_type(request,
+        "multipart/x-mixed-replace;boundary=" CAMERA_STREAM_BOUNDARY);
+    if (err == ESP_OK) err = httpd_resp_set_hdr(request, "Cache-Control", "no-store, no-transform");
+    if (err == ESP_OK) err = httpd_resp_set_hdr(request, "X-Accel-Buffering", "no");
+    if (err != ESP_OK) {
+        queue_camera_notice(id, true, 0, 0, 0);
+        return err;
+    }
 
-    char part_header[64];
+    int64_t stats_started = esp_timer_get_time();
+    int64_t log_started = stats_started;
+    unsigned stats_frames = 0;
+    unsigned log_frames = 0;
+    uint64_t log_bytes = 0;
+    int64_t stats_capture_us = 0;
+    int64_t log_capture_us = 0;
+    int64_t log_send_us = 0;
+    int64_t log_age_us = 0;
     bool stream_started = false;
     while (true) {
+        const int64_t cycle_started = esp_timer_get_time();
         camera_fb_t *frame = turret_camera_acquire_frame();
-        if (frame == NULL) {
-            ESP_LOGE(TAG, "Camera frame capture failed");
+        const int64_t capture_us = esp_timer_get_time() - cycle_started;
+        if (!valid_camera_jpeg(frame)) {
+            if (frame != NULL) turret_camera_return_frame(frame);
+            turret_camera_reset();
+            ESP_LOGW(TAG, "Camera stream capture failed; reconnect will initialize the camera again");
             if (!stream_started) {
-                return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR,
-                                           "Camera frame capture failed");
+                httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Camera capture failed");
             }
-            httpd_resp_send_chunk(request, NULL, 0);
-            return ESP_FAIL;
-        }
-        if (frame->format != PIXFORMAT_JPEG || frame->len < 2 ||
-            frame->buf[0] != 0xff || frame->buf[1] != 0xd8) {
-            ESP_LOGE(TAG, "Camera returned an invalid JPEG frame (format=%d, length=%u)",
-                     frame->format, (unsigned int)frame->len);
-            turret_camera_return_frame(frame);
-            if (!stream_started) {
-                return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR,
-                                           "Camera returned an invalid JPEG frame");
-            }
-            httpd_resp_send_chunk(request, NULL, 0);
-            return ESP_FAIL;
+            err = ESP_FAIL;
+            break;
         }
 
-        esp_err_t err = httpd_resp_send_chunk(request, STREAM_PART_BOUNDARY, strlen(STREAM_PART_BOUNDARY));
-        if (err == ESP_OK) {
-            stream_started = true;
+        // One multipart header chunk avoids separate boundary/header writes.
+        char header[128];
+        const int header_length = snprintf(header, sizeof(header),
+            "\r\n--" CAMERA_STREAM_BOUNDARY "\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",
+            (unsigned)frame->len);
+        if (header_length < 0 || (size_t)header_length >= sizeof(header)) {
+            turret_camera_return_frame(frame);
+            err = ESP_FAIL;
+            break;
         }
-        if (err == ESP_OK) {
-            const int header_length = snprintf(part_header, sizeof(part_header), STREAM_PART_HEADER,
-                                               (unsigned int)frame->len);
-            if (header_length < 0 || (size_t)header_length >= sizeof(part_header)) {
-                ESP_LOGE(TAG, "Camera stream frame header exceeded its buffer");
-                err = ESP_FAIL;
-            } else {
-                err = httpd_resp_send_chunk(request, part_header, (size_t)header_length);
-            }
-        }
-        if (err == ESP_OK) {
-            err = httpd_resp_send_chunk(request, (const char *)frame->buf, frame->len);
-        }
+        const int64_t send_started = esp_timer_get_time();
+        err = httpd_resp_send_chunk(request, header, header_length);
+        if (err == ESP_OK) stream_started = true;
+        if (err == ESP_OK) err = httpd_resp_send_chunk(request, (const char *)frame->buf, frame->len);
+        const int64_t sent_at = esp_timer_get_time();
+        const int64_t captured_at = (int64_t)frame->timestamp.tv_sec * 1000000 + frame->timestamp.tv_usec;
+        const int64_t age_us = sent_at > captured_at ? sent_at - captured_at : 0;
+        const size_t bytes = frame->len;
         turret_camera_return_frame(frame);
-        if (err != ESP_OK) {
-            return err;
+        if (err != ESP_OK) break;
+
+        stats_frames++;
+        log_frames++;
+        log_bytes += bytes;
+        stats_capture_us += capture_us;
+        log_capture_us += capture_us;
+        log_send_us += sent_at - send_started;
+        log_age_us += age_us;
+        if (sent_at - stats_started >= 2000000) {
+            queue_camera_notice(id, false, stats_frames * 1000000.0 / (sent_at - stats_started),
+                                (unsigned)(age_us / 1000), stats_capture_us / (1000.0 * stats_frames));
+            stats_started = sent_at;
+            stats_frames = 0;
+            stats_capture_us = 0;
         }
-        vTaskDelay(pdMS_TO_TICKS(100));
+        if (sent_at - log_started >= 5000000) {
+            ESP_LOGI(TAG, "Camera TX %.1f fps; average JPEG %u bytes, capture %.1f ms, send %.1f ms, frame age %.1f ms",
+                     log_frames * 1000000.0 / (sent_at - log_started),
+                     (unsigned)(log_bytes / log_frames), log_capture_us / (1000.0 * log_frames),
+                     log_send_us / (1000.0 * log_frames),
+                     log_age_us / (1000.0 * log_frames));
+            log_started = sent_at;
+            log_frames = 0;
+            log_bytes = 0;
+            log_capture_us = 0;
+            log_send_us = 0;
+            log_age_us = 0;
+        }
+
+        err = camera_yield();
+        if (err != ESP_OK) break;
     }
+    ESP_LOGI(TAG, "Camera stream ended: %s", esp_err_to_name(err));
+    queue_camera_notice(id, true, 0, 0, 0);
+    return err;
+}
+
+static esp_err_t camera_snapshot_handler(httpd_req_t *request)
+{
+    ESP_RETURN_ON_ERROR(httpd_resp_set_hdr(request, "Access-Control-Allow-Origin", "*"),
+                        TAG, "Failed to set camera CORS header");
+    if (!turret_camera_is_ready()) {
+        if (turret_camera_init() != ESP_OK) {
+            return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Camera initialization failed");
+        }
+    }
+    camera_fb_t *frame = turret_camera_acquire_frame();
+    if (frame == NULL) {
+        ESP_LOGW(TAG, "Camera capture failed; next snapshot will retry initialization");
+        turret_camera_reset();
+        return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Camera capture failed");
+    }
+    if (!valid_camera_jpeg(frame)) {
+        turret_camera_return_frame(frame);
+        turret_camera_reset();
+        return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Invalid camera JPEG");
+    }
+    esp_err_t err = httpd_resp_set_type(request, "image/jpeg");
+    if (err == ESP_OK) err = httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+    if (err == ESP_OK) err = httpd_resp_send(request, (const char *)frame->buf, frame->len);
+    turret_camera_return_frame(frame);
+    return err;
 }
 #endif
 
@@ -309,8 +607,12 @@ esp_err_t web_ui_start(void)
 
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "SoftAP start failed");
 
-    base_command_timer = xTimerCreate("base_stop",
-                                      pdMS_TO_TICKS(BASE_COMMAND_TIMEOUT_MS),
+    ESP_RETURN_ON_ERROR(esp_wifi_set_ps(WIFI_PS_NONE), TAG, "Could not disable Wi-Fi power saving");
+
+    base_control_mutex = xSemaphoreCreateMutex();
+    if (base_control_mutex == NULL) return ESP_ERR_NO_MEM;
+    base_command_timer = xTimerCreate("base_limit",
+                                      pdMS_TO_TICKS(BASE_MAX_RUN_MS),
                                       pdFALSE,
                                       NULL,
                                       base_command_timeout_callback);
@@ -321,8 +623,14 @@ esp_err_t web_ui_start(void)
 
     httpd_config_t server_config = HTTPD_DEFAULT_CONFIG();
     // Both HTTP servers share LWIP_MAX_SOCKETS; leave room for their internal sockets.
-    server_config.max_open_sockets = 2;
-    server_config.lru_purge_enable = true;
+    server_config.max_open_sockets = 3;
+    server_config.lru_purge_enable = false;
+    server_config.open_fn = http_socket_open;
+    server_config.close_fn = control_socket_close;
+    server_config.keep_alive_enable = true;
+    server_config.keep_alive_idle = 2;
+    server_config.keep_alive_interval = 1;
+    server_config.keep_alive_count = 3;
     ESP_RETURN_ON_ERROR(httpd_start(&server, &server_config), TAG, "HTTP server start failed");
 
     const httpd_uri_t index_uri = {
@@ -335,41 +643,53 @@ esp_err_t web_ui_start(void)
         .method = HTTP_GET,
         .handler = get_base_handler,
     };
-    const httpd_uri_t set_base_uri = {
-        .uri = "/api/base",
-        .method = HTTP_POST,
-        .handler = set_base_handler,
+    const httpd_uri_t control_uri = {
+        .uri = "/control",
+        .method = HTTP_GET,
+        .handler = control_handler,
+        .is_websocket = true,
     };
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &index_uri), TAG, "Control page route registration failed");
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &get_base_uri), TAG, "Base read route registration failed");
-    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &set_base_uri), TAG, "Base control route registration failed");
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &control_uri), TAG, "Base control route registration failed");
     ESP_LOGI(TAG, "HTTP control server started on port %d", server_config.server_port);
 
 #if CONFIG_CAM_ENABLE
-    httpd_config_t stream_config = HTTPD_DEFAULT_CONFIG();
-    stream_config.server_port = STREAM_HTTP_PORT;
-    stream_config.ctrl_port = server_config.ctrl_port + 1;
-    stream_config.max_open_sockets = 1;
-    stream_config.lru_purge_enable = true;
-    esp_err_t stream_err = httpd_start(&stream_server, &stream_config);
-    if (stream_err == ESP_OK) {
+    httpd_config_t camera_config = HTTPD_DEFAULT_CONFIG();
+    camera_config.server_port = CAMERA_HTTP_PORT;
+    camera_config.ctrl_port = server_config.ctrl_port + 1;
+    camera_config.max_open_sockets = 1;
+    camera_config.lru_purge_enable = true;
+    camera_config.task_priority = tskIDLE_PRIORITY + 3;
+    camera_config.open_fn = http_socket_open;
+    esp_err_t camera_err = camera_pacing_init();
+    if (camera_err == ESP_OK) camera_err = httpd_start(&camera_server, &camera_config);
+    if (camera_err == ESP_OK) {
         const httpd_uri_t camera_stream_uri = {
             .uri = "/stream",
             .method = HTTP_GET,
             .handler = camera_stream_handler,
         };
-        stream_err = httpd_register_uri_handler(stream_server, &camera_stream_uri);
-        if (stream_err != ESP_OK) {
-            ESP_LOGW(TAG, "Camera stream route registration failed: %s",
-                     esp_err_to_name(stream_err));
-            httpd_stop(stream_server);
-            stream_server = NULL;
+        const httpd_uri_t camera_snapshot_uri = {
+            .uri = "/snapshot",
+            .method = HTTP_GET,
+            .handler = camera_snapshot_handler,
+        };
+        camera_err = httpd_register_uri_handler(camera_server, &camera_stream_uri);
+        if (camera_err == ESP_OK) {
+            camera_err = httpd_register_uri_handler(camera_server, &camera_snapshot_uri);
+        }
+        if (camera_err != ESP_OK) {
+            ESP_LOGW(TAG, "Camera route registration failed: %s",
+                     esp_err_to_name(camera_err));
+            httpd_stop(camera_server);
+            camera_server = NULL;
         }
     } else {
-        ESP_LOGW(TAG, "Camera stream server start failed: %s", esp_err_to_name(stream_err));
+        ESP_LOGW(TAG, "Camera server start failed: %s", esp_err_to_name(camera_err));
     }
-    if (stream_err == ESP_OK) {
-        ESP_LOGI(TAG, "Separate camera stream available on HTTP port %d", STREAM_HTTP_PORT);
+    if (camera_err == ESP_OK) {
+        ESP_LOGI(TAG, "Camera stream runs without a fixed FPS cap on HTTP port %d", CAMERA_HTTP_PORT);
     }
 #endif
 

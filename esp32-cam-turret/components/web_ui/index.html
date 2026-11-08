@@ -552,10 +552,10 @@
         <span class="section-note">Off until started</span>
       </div>
       <div class="camera-frame">
-        <img id="camera-stream" alt="Live video from the turret camera">
+        <img id="camera-stream" crossorigin="anonymous" alt="Live 320 by 240 preview from the turret camera">
       </div>
       <div class="camera-controls">
-        <span class="camera-status" id="camera-status" role="status" aria-live="polite">Camera stream is stopped.</span>
+        <span class="camera-status" id="camera-status" role="status" aria-live="polite">Camera feed is stopped.</span>
         <button class="camera-toggle" id="camera-toggle" type="button" aria-pressed="false">Start feed</button>
       </div>
     </section>
@@ -564,7 +564,7 @@
       <section class="panel control-panel" aria-labelledby="controls-title">
         <div class="section-heading">
           <h2 id="controls-title">Servo controls</h2>
-          <span class="section-note">Hold to turn · release to stop</span>
+          <span class="section-note">Hold up to 10 seconds to turn · release to stop</span>
         </div>
 
         <div class="axis-readouts base-only" aria-label="Current base motion">
@@ -632,113 +632,178 @@
   <script>
     const baseLeftSpeed = -5;
     const baseRightSpeed = 10;
-    const baseHeartbeatIntervalMs = 250;
-    const baseRequestTimeoutMs = 450;
     const logList = document.getElementById("log-list");
     const cameraStream = document.getElementById("camera-stream");
     const cameraStatus = document.getElementById("camera-status");
     const cameraToggle = document.getElementById("camera-toggle");
-    let cameraActive = false;
+    const baseButtons = [...document.querySelectorAll('.direction-button[data-axis="base"]')];
     let activeBaseSpeed = 0;
-    let baseHeartbeatTimer = null;
-    let baseCommandInFlight = false;
-    let pendingBaseSpeed = null;
-    let baseRequestFailed = false;
-
-    function stopCamera() {
-      cameraActive = false;
-      cameraStream.removeAttribute("src");
-      cameraToggle.textContent = "Start feed";
-      cameraToggle.setAttribute("aria-pressed", "false");
-    }
-
-    cameraToggle.addEventListener("click", () => {
-      if (cameraActive) {
-        stopCamera();
-        cameraStatus.textContent = "Camera stream stopped.";
-        return;
-      }
-
-      cameraActive = true;
-      cameraToggle.textContent = "Stop feed";
-      cameraToggle.setAttribute("aria-pressed", "true");
-      cameraStatus.textContent = "Connecting to camera…";
-      cameraStream.src = `${window.location.protocol}//${window.location.hostname}:81/stream?start=${Date.now()}`;
-    });
-
-    cameraStream.addEventListener("load", () => {
-      if (cameraActive) cameraStatus.textContent = "Live camera feed.";
-    });
-    cameraStream.addEventListener("error", () => {
-      if (!cameraActive) return;
-      cameraStatus.textContent = "Camera unavailable. Servo controls remain independent.";
-      stopCamera();
-    });
+    let controlSocket = null;
+    let controlRetryTimer = null;
+    let controlTakenOver = false;
+    let pageActive = true;
+    let cameraActive = false;
+    let cameraTimer = null;
+    let cameraStreamId = null;
+    let cameraHasStats = false;
+    let cameraAttempt = 0;
 
     function renderBaseSpeed(speed) {
-      const state = speed < 0 ? "Turning left" : speed > 0 ? "Turning right" : "Stopped";
-      document.getElementById("base-value").textContent = state;
+      document.getElementById("base-value").textContent =
+        speed < 0 ? "Turning left" : speed > 0 ? "Turning right" : "Stopped";
     }
 
-    function queueBaseSpeed(speed) {
-      pendingBaseSpeed = speed;
-      if (baseCommandInFlight) return;
+    function enableBaseControls(enabled) {
+      baseButtons.forEach(button => { button.disabled = !enabled; });
+    }
 
-      baseCommandInFlight = true;
-      void (async () => {
-        while (pendingBaseSpeed !== null) {
-          const commandSpeed = pendingBaseSpeed;
-          pendingBaseSpeed = null;
-          const controller = new AbortController();
-          const timeout = window.setTimeout(() => controller.abort(), baseRequestTimeoutMs);
-          try {
-            const response = await fetch("/api/base", {
-              method: "POST",
-              headers: { "Content-Type": "text/plain" },
-              body: `${commandSpeed}`,
-              keepalive: commandSpeed === 0,
-              signal: controller.signal
-            });
-            const result = await response.json();
-            if (!response.ok) {
-              throw new Error(result.error || `Request failed (${response.status})`);
-            }
-            baseRequestFailed = false;
-          } catch (error) {
-            const message = error.name === "AbortError" ? "Request timed out" : error.message;
-            if (!baseRequestFailed) addLog(`Base command failed: ${message}`);
-            baseRequestFailed = true;
-          } finally {
-            window.clearTimeout(timeout);
-          }
+    function connectControl() {
+      if (controlTakenOver || !pageActive || document.hidden ||
+          (controlSocket && controlSocket.readyState <= WebSocket.OPEN)) return;
+      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const socket = new WebSocket(`${protocol}//${window.location.host}/control`);
+      controlSocket = socket;
+      socket.addEventListener("open", () => {
+        if (controlSocket !== socket || !pageActive || document.hidden) {
+          socket.close();
+          return;
         }
-        baseCommandInFlight = false;
-      })();
+        activeBaseSpeed = 0;
+        socket.send("0");
+        enableBaseControls(true);
+        addLog("Base control connected.");
+        if (cameraActive) requestCameraStream();
+      });
+      socket.addEventListener("message", event => {
+        if (controlSocket !== socket) return;
+        try {
+          const result = JSON.parse(event.data);
+          if (result.camera) {
+            handleCameraMessage(result);
+            return;
+          }
+          if (result.error) throw new Error(result.error);
+          if (!Number.isInteger(result.speed) || result.speed < -100 || result.speed > 100) {
+            throw new Error("Invalid base acknowledgement");
+          }
+          if (result.reason === "motion_limit") {
+            activeBaseSpeed = 0;
+            addLog("10-second motion limit reached; release and press again.");
+          }
+          // Ignore acknowledgements for a direction already released or changed.
+          if (result.speed !== activeBaseSpeed) return;
+          renderBaseSpeed(result.speed);
+          if (result.speed !== 0) addLog(`Base speed ${result.speed}% confirmed.`);
+        } catch (error) {
+          addLog(`Base control error: ${error.message}`);
+          stopBaseDrive();
+          socket.close();
+        }
+      });
+      socket.addEventListener("close", event => {
+        if (controlSocket !== socket) return;
+        controlSocket = null;
+        activeBaseSpeed = 0;
+        clearCameraConnection();
+        if (cameraActive) cameraStatus.textContent = "Camera paused while reconnecting control...";
+        enableBaseControls(false);
+        document.getElementById("base-value").textContent = "Disconnected";
+        if (event.code === 1008) {
+          controlTakenOver = true;
+          cameraActive = false;
+          cameraToggle.textContent = "Start feed";
+          cameraToggle.setAttribute("aria-pressed", "false");
+          cameraStatus.textContent = "Camera stopped; another page has control.";
+          addLog("Control moved to another page. Reload this page to take control again.");
+          return;
+        }
+        if (pageActive && !document.hidden) {
+          addLog("Base disconnected; reconnecting. Motion will not resume automatically.");
+          controlRetryTimer = window.setTimeout(() => {
+            controlRetryTimer = null;
+            connectControl();
+          }, 1000);
+        }
+      });
+      // Browsers follow WebSocket errors with a close event, which handles recovery.
+      socket.addEventListener("error", () => socket.close());
     }
 
     function setBaseSpeed(speed) {
       if (activeBaseSpeed === speed) return;
-      activeBaseSpeed = speed;
-      renderBaseSpeed(speed);
-      queueBaseSpeed(speed);
-      addLog(speed === 0 ? "Base stopped." : `Turning base ${speed < 0 ? "left" : "right"}.`);
+      const socket = controlSocket;
+      if (!socket || socket.readyState !== WebSocket.OPEN) return;
+      try {
+        socket.send(String(speed));
+        activeBaseSpeed = speed;
+        if (speed !== 0) addLog(`Turn ${speed < 0 ? "left" : "right"} requested.`);
+      } catch (error) {
+        addLog(`Base command could not be sent: ${error.message}`);
+        socket.close();
+      }
     }
 
     function stopBaseDrive() {
-      if (baseHeartbeatTimer !== null) {
-        window.clearInterval(baseHeartbeatTimer);
-        baseHeartbeatTimer = null;
-      }
       setBaseSpeed(0);
     }
 
-    function startBaseDrive(speed) {
-      if (baseHeartbeatTimer !== null) {
-        window.clearInterval(baseHeartbeatTimer);
-      }
-      setBaseSpeed(speed);
-      baseHeartbeatTimer = window.setInterval(() => queueBaseSpeed(speed), baseHeartbeatIntervalMs);
+    function clearCameraConnection() {
+      if (cameraTimer !== null) window.clearTimeout(cameraTimer);
+      cameraTimer = null;
+      cameraStreamId = null;
+      cameraHasStats = false;
+      cameraStream.removeAttribute("src");
     }
+
+    function requestCameraStream() {
+      if (!cameraActive || !pageActive || document.hidden || cameraStreamId !== null) return;
+      if (!controlSocket || controlSocket.readyState !== WebSocket.OPEN) {
+        cameraStatus.textContent = "Waiting for control connection...";
+        return;
+      }
+      cameraStreamId = `${Date.now()}-${++cameraAttempt}`;
+      cameraStatus.textContent = "Connecting to camera...";
+      cameraStream.src = `${window.location.protocol}//${window.location.hostname}:81/stream?id=${cameraStreamId}`;
+    }
+
+    function retryCameraStream() {
+      if (!cameraActive || !pageActive || document.hidden || cameraTimer !== null) return;
+      clearCameraConnection();
+      cameraStatus.textContent = "Camera interrupted; reconnecting...";
+      cameraTimer = window.setTimeout(() => {
+        cameraTimer = null;
+        requestCameraStream();
+      }, 1000);
+    }
+
+    function handleCameraMessage(result) {
+      if (!cameraActive || cameraStreamId === null || result.id !== cameraStreamId) return;
+      if (result.camera === "ended") {
+        retryCameraStream();
+      } else if (result.camera === "stats" && Number.isFinite(result.fps)) {
+        cameraHasStats = true;
+        const age = Number.isFinite(result.frame_age_ms)
+          ? ` Frame age at ESP32 send: ${result.frame_age_ms} ms.` : "";
+        cameraStatus.textContent = `Live camera: ${result.fps.toFixed(1)} FPS at 320x240 (uncapped).${age}`;
+      }
+    }
+
+    cameraStream.addEventListener("load", () => {
+      if (cameraActive && cameraStreamId !== null && !cameraHasStats && !document.hidden) {
+        cameraStatus.textContent = "Camera connected; measuring frame rate...";
+      }
+    });
+    cameraStream.addEventListener("error", () => {
+      if (cameraStreamId !== null) retryCameraStream();
+    });
+    cameraToggle.addEventListener("click", () => {
+      cameraActive = !cameraActive;
+      clearCameraConnection();
+      cameraToggle.textContent = cameraActive ? "Stop feed" : "Start feed";
+      cameraToggle.setAttribute("aria-pressed", String(cameraActive));
+      cameraStatus.textContent = cameraActive ? "Connecting to camera..." : "Camera feed stopped.";
+      if (cameraActive) requestCameraStream();
+    });
 
     function addLog(message) {
       const emptyMessage = logList.querySelector(".log-empty");
@@ -766,34 +831,55 @@
       }
     }
 
-    document.querySelectorAll('.direction-button[data-axis="base"]').forEach((button) => {
+    baseButtons.forEach(button => {
       const speed = button.dataset.direction === "left" ? baseLeftSpeed : baseRightSpeed;
-      button.addEventListener("pointerdown", (event) => {
+      button.addEventListener("pointerdown", event => {
+        if (event.button !== 0) return;
         event.preventDefault();
         button.setPointerCapture(event.pointerId);
-        startBaseDrive(speed);
+        setBaseSpeed(speed);
       });
       button.addEventListener("pointerup", stopBaseDrive);
       button.addEventListener("pointercancel", stopBaseDrive);
       button.addEventListener("lostpointercapture", stopBaseDrive);
-      button.addEventListener("keydown", (event) => {
+      button.addEventListener("keydown", event => {
         if (event.key !== " " && event.key !== "Enter") return;
         event.preventDefault();
-        startBaseDrive(speed);
+        if (!event.repeat) setBaseSpeed(speed);
       });
-      button.addEventListener("keyup", (event) => {
+      button.addEventListener("keyup", event => {
         if (event.key === " " || event.key === "Enter") stopBaseDrive();
       });
       button.addEventListener("blur", stopBaseDrive);
     });
 
+    function pausePage() {
+      stopBaseDrive();
+      clearCameraConnection();
+      if (cameraActive) cameraStatus.textContent = "Camera paused while page is hidden.";
+      if (controlRetryTimer !== null) window.clearTimeout(controlRetryTimer);
+      controlRetryTimer = null;
+      if (controlSocket) controlSocket.close();
+      enableBaseControls(false);
+    }
+
     window.addEventListener("blur", stopBaseDrive);
     window.addEventListener("pagehide", () => {
-      stopBaseDrive();
-      navigator.sendBeacon("/api/base", new Blob(["0"], { type: "text/plain" }));
+      pageActive = false;
+      pausePage();
+    });
+    window.addEventListener("pageshow", () => {
+      pageActive = true;
+      connectControl();
+      if (cameraActive && !cameraStream.hasAttribute("src")) requestCameraStream();
     });
     document.addEventListener("visibilitychange", () => {
-      if (document.hidden) stopBaseDrive();
+      if (document.hidden) {
+        pausePage();
+      } else {
+        connectControl();
+        if (cameraActive) requestCameraStream();
+      }
     });
 
     document.getElementById("clear-log").addEventListener("click", () => {
@@ -804,24 +890,9 @@
       logList.append(emptyMessage);
     });
 
-    addLog("Connecting to base servo…");
-    fetch("/api/base")
-      .then(async (response) => {
-        const result = await response.json();
-        if (!response.ok) {
-          throw new Error(result.error || `Request failed (${response.status})`);
-        }
-        if (result.speed !== 0 && activeBaseSpeed === 0) {
-          renderBaseSpeed(0);
-          queueBaseSpeed(0);
-        } else if (activeBaseSpeed === 0) {
-          renderBaseSpeed(0);
-        }
-        addLog("Connected to base servo.");
-      })
-      .catch((error) => {
-        addLog(`Could not connect to base servo: ${error.message}`);
-      });
+    enableBaseControls(false);
+    addLog("Connecting to base control...");
+    connectControl();
   </script>
 </body>
 </html>

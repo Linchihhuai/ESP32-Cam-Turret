@@ -4,3 +4,9 @@ CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_TYPE_AUTO=y
 CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_USE_MALLOC=y
+# OV5640 JPEGs can be rejected as NO-EOI by the direct PSRAM DMA path.
+CONFIG_CAMERA_PSRAM_DMA=n
+# Leave more CPU headroom for JPEG copies and networking with direct DMA off.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+# Optimize capture/copy/network code for throughput.
+CONFIG_COMPILER_OPTIMIZATION_PERF=y

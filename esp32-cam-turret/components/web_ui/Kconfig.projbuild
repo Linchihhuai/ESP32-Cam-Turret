@@ -1,5 +1,10 @@
 menu "Turret web control"
 
+config WEB_UI_WS_CONTROL
+    bool
+    default y
+    select HTTPD_WS_SUPPORT
+
 config WEB_UI_AP_SSID
     string "Control Wi-Fi network name"
     default "Turret-Control"
