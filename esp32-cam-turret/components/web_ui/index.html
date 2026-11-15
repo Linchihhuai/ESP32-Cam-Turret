@@ -630,14 +630,14 @@
   </main>
 
   <script>
-    const baseLeftSpeed = -5;
-    const baseRightSpeed = 10;
+    const baseLeftAnglePercent = -5;
+    const baseRightAnglePercent = 10;
     const logList = document.getElementById("log-list");
     const cameraStream = document.getElementById("camera-stream");
     const cameraStatus = document.getElementById("camera-status");
     const cameraToggle = document.getElementById("camera-toggle");
     const baseButtons = [...document.querySelectorAll('.direction-button[data-axis="base"]')];
-    let activeBaseSpeed = 0;
+    let activeBaseAnglePercent = 0;
     let controlSocket = null;
     let controlRetryTimer = null;
     let controlTakenOver = false;
@@ -648,9 +648,9 @@
     let cameraHasStats = false;
     let cameraAttempt = 0;
 
-    function renderBaseSpeed(speed) {
+    function renderBaseAnglePercent(anglePercent) {
       document.getElementById("base-value").textContent =
-        speed < 0 ? "Turning left" : speed > 0 ? "Turning right" : "Stopped";
+        anglePercent < 0 ? "Turning left" : anglePercent > 0 ? "Turning right" : "Stopped";
     }
 
     function enableBaseControls(enabled) {
@@ -668,7 +668,7 @@
           socket.close();
           return;
         }
-        activeBaseSpeed = 0;
+        activeBaseAnglePercent = 0;
         socket.send("0");
         enableBaseControls(true);
         addLog("Base control connected.");
@@ -683,17 +683,18 @@
             return;
           }
           if (result.error) throw new Error(result.error);
-          if (!Number.isInteger(result.speed) || result.speed < -100 || result.speed > 100) {
+          if (!Number.isInteger(result.angle_percent) ||
+              result.angle_percent < -100 || result.angle_percent > 100) {
             throw new Error("Invalid base acknowledgement");
           }
           if (result.reason === "motion_limit") {
-            activeBaseSpeed = 0;
+            activeBaseAnglePercent = 0;
             addLog("10-second motion limit reached; release and press again.");
           }
           // Ignore acknowledgements for a direction already released or changed.
-          if (result.speed !== activeBaseSpeed) return;
-          renderBaseSpeed(result.speed);
-          if (result.speed !== 0) addLog(`Base speed ${result.speed}% confirmed.`);
+          if (result.angle_percent !== activeBaseAnglePercent) return;
+          renderBaseAnglePercent(result.angle_percent);
+          if (result.angle_percent !== 0) addLog(`Base angle command ${result.angle_percent}% confirmed.`);
         } catch (error) {
           addLog(`Base control error: ${error.message}`);
           stopBaseDrive();
@@ -703,7 +704,7 @@
       socket.addEventListener("close", event => {
         if (controlSocket !== socket) return;
         controlSocket = null;
-        activeBaseSpeed = 0;
+        activeBaseAnglePercent = 0;
         clearCameraConnection();
         if (cameraActive) cameraStatus.textContent = "Camera paused while reconnecting control...";
         enableBaseControls(false);
@@ -729,14 +730,14 @@
       socket.addEventListener("error", () => socket.close());
     }
 
-    function setBaseSpeed(speed) {
-      if (activeBaseSpeed === speed) return;
+    function setBaseAnglePercent(anglePercent) {
+      if (activeBaseAnglePercent === anglePercent) return;
       const socket = controlSocket;
       if (!socket || socket.readyState !== WebSocket.OPEN) return;
       try {
-        socket.send(String(speed));
-        activeBaseSpeed = speed;
-        if (speed !== 0) addLog(`Turn ${speed < 0 ? "left" : "right"} requested.`);
+        socket.send(String(anglePercent));
+        activeBaseAnglePercent = anglePercent;
+        if (anglePercent !== 0) addLog(`Turn ${anglePercent < 0 ? "left" : "right"} requested.`);
       } catch (error) {
         addLog(`Base command could not be sent: ${error.message}`);
         socket.close();
@@ -744,7 +745,7 @@
     }
 
     function stopBaseDrive() {
-      setBaseSpeed(0);
+      setBaseAnglePercent(0);
     }
 
     function clearCameraConnection() {
@@ -832,12 +833,12 @@
     }
 
     baseButtons.forEach(button => {
-      const speed = button.dataset.direction === "left" ? baseLeftSpeed : baseRightSpeed;
+      const anglePercent = button.dataset.direction === "left" ? baseLeftAnglePercent : baseRightAnglePercent;
       button.addEventListener("pointerdown", event => {
         if (event.button !== 0) return;
         event.preventDefault();
         button.setPointerCapture(event.pointerId);
-        setBaseSpeed(speed);
+        setBaseAnglePercent(anglePercent);
       });
       button.addEventListener("pointerup", stopBaseDrive);
       button.addEventListener("pointercancel", stopBaseDrive);
@@ -845,7 +846,7 @@
       button.addEventListener("keydown", event => {
         if (event.key !== " " && event.key !== "Enter") return;
         event.preventDefault();
-        if (!event.repeat) setBaseSpeed(speed);
+        if (!event.repeat) setBaseAnglePercent(anglePercent);
       });
       button.addEventListener("keyup", event => {
         if (event.key === " " || event.key === "Enter") stopBaseDrive();

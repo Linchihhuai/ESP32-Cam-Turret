@@ -14,16 +14,19 @@ static const char *TAG = "turret_app";
 static esp_err_t run_camera_capture_test(void)
 {
     const esp_err_t init_err = turret_camera_init();
-    if (init_err != ESP_OK) {
+    if (init_err != ESP_OK)
+    {
         ESP_LOGE(TAG, "Camera-only diagnostic could not initialize camera: %s",
                  esp_err_to_name(init_err));
         return ESP_OK;
     }
 
     unsigned successful_frames = 0;
-    for (unsigned attempt = 1; attempt <= 3; attempt++) {
+    for (unsigned attempt = 1; attempt <= 3; attempt++)
+    {
         camera_fb_t *frame = turret_camera_acquire_frame();
-        if (frame == NULL) {
+        if (frame == NULL)
+        {
             ESP_LOGE(TAG, "Camera-only diagnostic capture %u/3 failed", attempt);
             continue;
         }
@@ -47,14 +50,15 @@ esp_err_t app_start(void)
 #if CONFIG_CAM_ENABLE && CONFIG_CAM_CAPTURE_TEST
     return run_camera_capture_test();
 #endif
-    ESP_RETURN_ON_ERROR(servo_init((gpio_num_t)CONFIG_APP_SERVO_GPIO), TAG, "Servo initialization failed");
-    ESP_RETURN_ON_ERROR(servo_set_speed(0), TAG, "Servo neutral command failed");
+    ESP_RETURN_ON_ERROR(servo_init((gpio_num_t)CONFIG_APP_BASE_SERVO_GPIO, (gpio_num_t)CONFIG_APP_TILT_SERVO_GPIO), TAG, "Servo initialization failed");
+    ESP_RETURN_ON_ERROR(servo_set_angle_percent(0), TAG, "Servo neutral command failed");
 #if CONFIG_CAM_ENABLE
     ESP_LOGI(TAG, "Camera initialization is deferred until its separate stream is requested");
 #else
     ESP_LOGI(TAG, "Camera disabled; starting control page without video");
 #endif
     ESP_RETURN_ON_ERROR(web_ui_start(), TAG, "Web control initialization failed");
-    ESP_LOGI(TAG, "Base servo ready on GPIO %d", CONFIG_APP_SERVO_GPIO);
+    ESP_LOGI(TAG, "Base servo ready on GPIO %d", CONFIG_APP_BASE_SERVO_GPIO);
+    ESP_LOGI(TAG, "Tilt servo ready on GPIO %d", CONFIG_APP_TILT_SERVO_GPIO);
     return ESP_OK;
 }

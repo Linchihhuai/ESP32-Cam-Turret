@@ -102,7 +102,7 @@ static esp_err_t send_error(httpd_req_t *request, const char *status, const char
 // Call with base_control_mutex held; never hold it while sending network data.
 static esp_err_t stop_base_locked(void)
 {
-    const esp_err_t err = servo_set_speed(0);
+    const esp_err_t err = servo_set_angle_percent(0);
     base_motion_running = false;
     base_motion_generation++;
     if (xTimerStop(base_command_timer, pdMS_TO_TICKS(10)) != pdPASS) {
@@ -124,7 +124,7 @@ static void notify_base_limit(void *arg)
                          base_motion_generation == notice->generation;
     xSemaphoreGive(base_control_mutex);
     if (current && httpd_ws_get_fd_info(server, notice->fd) == HTTPD_WS_CLIENT_WEBSOCKET) {
-        const char *message = "{\"speed\":0,\"reason\":\"motion_limit\"}";
+        const char *message = "{\"angle_percent\":0,\"reason\":\"motion_limit\"}";
         httpd_ws_frame_t frame = {
             .type = HTTPD_WS_TYPE_TEXT,
             .payload = (uint8_t *)message,
@@ -147,7 +147,7 @@ static void base_command_timeout_callback(TimerHandle_t timer)
         xSemaphoreGive(base_control_mutex);
         return;
     }
-    const esp_err_t err = servo_set_speed(0);
+    const esp_err_t err = servo_set_angle_percent(0);
     base_motion_running = false;
     base_motion_generation++;
     const int fd = controller_fd;
@@ -169,15 +169,15 @@ static void base_command_timeout_callback(TimerHandle_t timer)
 
 static esp_err_t get_base_handler(httpd_req_t *request)
 {
-    int speed_percent;
-    const esp_err_t err = servo_get_speed(&speed_percent);
+    int angle_percent;
+    const esp_err_t err = servo_get_angle_percent(&angle_percent);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to read base servo command: %s", esp_err_to_name(err));
         return send_error(request, "500 Internal Server Error", "{\"error\":\"Failed to read base servo command.\"}");
     }
 
     char response[32];
-    const int response_length = snprintf(response, sizeof(response), "{\"speed\":%d}", speed_percent);
+    const int response_length = snprintf(response, sizeof(response), "{\"angle_percent\":%d}", angle_percent);
     if (response_length < 0 || (size_t)response_length >= sizeof(response)) {
         return send_error(request, "500 Internal Server Error", "{\"error\":\"Failed to format base command.\"}");
     }
@@ -248,14 +248,14 @@ static esp_err_t control_handler(httpd_req_t *request)
             httpd_sess_trigger_close(server, previous_fd);
         }
         if (err != ESP_OK) return ESP_FAIL;
-        return send_control_message(request, "{\"speed\":0}");
+        return send_control_message(request, "{\"angle_percent\":0}");
     }
 
     httpd_ws_frame_t frame = {0};
     ESP_RETURN_ON_ERROR(httpd_ws_recv_frame(request, &frame, 0), TAG, "Could not read control frame");
     if (frame.type != HTTPD_WS_TYPE_TEXT || !frame.final ||
         frame.len == 0 || frame.len > REQUEST_BODY_MAX_LENGTH) {
-        send_control_message(request, "{\"error\":\"Expected one small text speed command.\"}");
+        send_control_message(request, "{\"error\":\"Expected one small angle-percent command.\"}");
         return ESP_FAIL;
     }
     uint8_t body[REQUEST_BODY_MAX_LENGTH + 1];
@@ -265,10 +265,10 @@ static esp_err_t control_handler(httpd_req_t *request)
     body[frame.len] = '\0';
     errno = 0;
     char *end = NULL;
-    const long speed = strtol((const char *)body, &end, 10);
+    const long angle_percent = strtol((const char *)body, &end, 10);
     if (end == (char *)body || errno == ERANGE || end != (char *)body + frame.len ||
-        speed < -100 || speed > 100) {
-        return send_control_message(request, "{\"error\":\"Speed must be a whole number from -100 to 100.\"}");
+        angle_percent < -100 || angle_percent > 100) {
+        return send_control_message(request, "{\"error\":\"Angle percent must be a whole number from -100 to 100.\"}");
     }
 
     xSemaphoreTake(base_control_mutex, portMAX_DELAY);
@@ -276,12 +276,12 @@ static esp_err_t control_handler(httpd_req_t *request)
         xSemaphoreGive(base_control_mutex);
         return ESP_FAIL;
     }
-    int current_speed;
-    esp_err_t err = servo_get_speed(&current_speed);
-    if (err == ESP_OK && speed == 0) {
+    int current_angle_percent;
+    esp_err_t err = servo_get_angle_percent(&current_angle_percent);
+    if (err == ESP_OK && angle_percent == 0) {
         err = stop_base_locked();
-    } else if (err == ESP_OK && speed != current_speed) {
-        err = servo_set_speed((int)speed);
+    } else if (err == ESP_OK && angle_percent != current_angle_percent) {
+        err = servo_set_angle_percent((int)angle_percent);
         if (err == ESP_OK) {
             base_motion_running = true;
             base_motion_started_at = xTaskGetTickCount();
@@ -295,11 +295,11 @@ static esp_err_t control_handler(httpd_req_t *request)
     }
     xSemaphoreGive(base_control_mutex);
     if (err != ESP_OK) {
-        return send_control_message(request, "{\"error\":\"Could not apply base speed.\"}");
+        return send_control_message(request, "{\"error\":\"Could not apply base angle command.\"}");
     }
-    if (speed != current_speed) ESP_LOGI(TAG, "Base speed: %ld%%", speed);
+    if (angle_percent != current_angle_percent) ESP_LOGI(TAG, "Base angle command: %ld%%", angle_percent);
     char response[32];
-    snprintf(response, sizeof(response), "{\"speed\":%ld}", speed);
+    snprintf(response, sizeof(response), "{\"angle_percent\":%ld}", angle_percent);
     return send_control_message(request, response);
 }
 

@@ -1,11 +1,18 @@
 menu "Turret application"
 
-config APP_SERVO_GPIO
+config APP_BASE_SERVO_GPIO
     int "Servo signal GPIO"
     range 0 39
     default 14
     help
-        GPIO connected to the servo signal wire. Confirm it is available on
+        GPIO connected to the base servo signal wire. Confirm it is available on
         your board and is not shared with an enabled peripheral.
 
+config APP_TILT_SERVO_GPIO
+    int "Servo signal GPIO"
+    range 0 39
+    default 21
+    help
+        GPIO connected to the tilt servo signal wire. Confirm it is available on
+        your board and is not shared with an enabled peripheral.
 endmenu

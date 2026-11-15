@@ -36,7 +36,7 @@ esp_err_t turret_camera_init(void)
         .pixel_format = PIXFORMAT_JPEG,
         .frame_size = FRAMESIZE_QVGA,
         // Preserve useful hand/body detail instead of maximizing compression.
-        .jpeg_quality = 12,
+        .jpeg_quality = 18,
         .fb_count = 2,
         .grab_mode = CAMERA_GRAB_LATEST,
         .fb_location = CAMERA_FB_IN_PSRAM,
@@ -50,7 +50,8 @@ esp_err_t turret_camera_init(void)
     }
 
     initialized = true;
-    ESP_LOGI(TAG, "OV5640 ready: QVGA 320x240 JPEG quality 18, 20 MHz XCLK, two latest-frame buffers");
+    ESP_LOGI(TAG, "OV5640 ready: QVGA 320x240 JPEG quality %d, %d MHz XCLK, two latest-frame buffers",
+             config.jpeg_quality, config.xclk_freq_hz / 1000000);
     ESP_LOGI(TAG, "Direct PSRAM DMA: %s", esp_camera_get_psram_mode() ? "enabled" : "disabled");
     return initialization_result;
 }

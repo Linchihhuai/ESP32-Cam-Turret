@@ -99,9 +99,9 @@ function setup() {
   assert.deepStrictEqual(socket.sent, ["0", "10", "0", "10", "0", "10", "0"]);
   assert.equal(app.timers.size, 0, "movement must not depend on a browser timer");
   assert(!app.logs.some(text => text.includes("Stop requested")));
-  socket.message({ speed: 10 });
+  socket.message({ angle_percent: 10 });
   assert(!app.logs.some(text => text.includes("confirmed")), "released motion must not be shown as current");
-  socket.message({ speed: 0 });
+  socket.message({ angle_percent: 0 });
   assert.equal(app.elements.get("base-value").textContent, "Stopped");
 }
 
@@ -113,7 +113,7 @@ function setup() {
   button.emit("keydown", { key: "Enter", repeat: false, preventDefault() {} });
   for (let i = 0; i < 30; i++) button.emit("keydown", { key: "Enter", repeat: true, preventDefault() {} });
   assert.deepStrictEqual(socket.sent, ["0", "10"]);
-  socket.message({ speed: 0, reason: "motion_limit" });
+  socket.message({ angle_percent: 0, reason: "motion_limit" });
   assert.equal(app.elements.get("base-value").textContent, "Stopped");
   button.emit("keydown", { key: "Enter", repeat: true, preventDefault() {} });
   assert.deepStrictEqual(socket.sent, ["0", "10"], "key repeat must not restart motion after the limit");
@@ -133,7 +133,7 @@ function setup() {
   const next = app.Socket.connections[1];
   next.open();
   assert.deepStrictEqual(next.sent, ["0"], "reconnection must not replay movement");
-  old.message({ speed: 10 });
+  old.message({ angle_percent: 10 });
   assert.equal(app.elements.get("base-value").textContent, "Disconnected");
 }
 
