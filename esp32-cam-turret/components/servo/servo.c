@@ -98,7 +98,7 @@ esp_err_t servo_init(gpio_num_t base_gpio, gpio_num_t tilt_gpio)
     return ESP_OK;
 }
 
-esp_err_t servo_set_angle_percent(int angle_percent)
+static esp_err_t set_channel_angle_percent(ledc_channel_t channel, int angle_percent)
 {
     if (!initialized)
     {
@@ -118,19 +118,29 @@ esp_err_t servo_set_angle_percent(int angle_percent)
                                                angle_percent * SERVO_PULSE_US_PER_ANGLE_PERCENT);
     const uint32_t duty = (pulse_width_us * SERVO_PWM_FREQUENCY_HZ * SERVO_DUTY_MAX_COUNTS) / 1000000U;
 
-    esp_err_t err = ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty);
+    esp_err_t err = ledc_set_duty(LEDC_LOW_SPEED_MODE, channel, duty);
     if (err != ESP_OK)
     {
         xSemaphoreGive(servo_mutex);
         return err;
     }
-    err = ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
-    if (err == ESP_OK)
+    err = ledc_update_duty(LEDC_LOW_SPEED_MODE, channel);
+    if (err == ESP_OK && channel == LEDC_CHANNEL_0)
     {
         current_angle_percent = angle_percent;
     }
     xSemaphoreGive(servo_mutex);
     return err;
+}
+
+esp_err_t servo_set_angle_percent(int angle_percent)
+{
+    return set_channel_angle_percent(LEDC_CHANNEL_0, angle_percent);
+}
+
+esp_err_t servo_set_tilt_angle_percent(int angle_percent)
+{
+    return set_channel_angle_percent(LEDC_CHANNEL_2, angle_percent);
 }
 
 esp_err_t servo_get_angle_percent(int *angle_percent)

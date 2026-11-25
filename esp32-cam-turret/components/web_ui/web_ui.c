@@ -40,6 +40,8 @@ static uint32_t controller_generation;
 static bool base_motion_running;
 static TickType_t base_motion_started_at;
 static uint32_t base_motion_generation;
+// Positional tilt holds its last target across controller disconnects.
+static int tilt_angle_percent;
 #if CONFIG_CAM_ENABLE
 static httpd_handle_t camera_server;
 static SemaphoreHandle_t camera_frame_ready;
@@ -48,6 +50,18 @@ static esp_timer_handle_t camera_frame_timer;
 
 extern const uint8_t index_html_gz_start[] asm("_binary_index_html_gz_start");
 extern const uint8_t index_html_gz_end[] asm("_binary_index_html_gz_end");
+extern const uint8_t styles_css_gz_start[] asm("_binary_styles_css_gz_start");
+extern const uint8_t styles_css_gz_end[] asm("_binary_styles_css_gz_end");
+extern const uint8_t app_js_gz_start[] asm("_binary_app_js_gz_start");
+extern const uint8_t app_js_gz_end[] asm("_binary_app_js_gz_end");
+extern const uint8_t servo_js_gz_start[] asm("_binary_servo_js_gz_start");
+extern const uint8_t servo_js_gz_end[] asm("_binary_servo_js_gz_end");
+extern const uint8_t cam_js_gz_start[] asm("_binary_cam_js_gz_start");
+extern const uint8_t cam_js_gz_end[] asm("_binary_cam_js_gz_end");
+extern const uint8_t log_js_gz_start[] asm("_binary_log_js_gz_start");
+extern const uint8_t log_js_gz_end[] asm("_binary_log_js_gz_end");
+extern const uint8_t connection_js_gz_start[] asm("_binary_connection_js_gz_start");
+extern const uint8_t connection_js_gz_end[] asm("_binary_connection_js_gz_end");
 
 static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
 {
@@ -76,9 +90,10 @@ static esp_err_t finish_http_response(httpd_req_t *request, esp_err_t result)
     return httpd_sess_trigger_close(request->handle, httpd_req_to_sockfd(request));
 }
 
-static esp_err_t index_handler(httpd_req_t *request)
+static esp_err_t send_asset(httpd_req_t *request, const uint8_t *start,
+                            const uint8_t *end, const char *content_type)
 {
-    ESP_RETURN_ON_ERROR(httpd_resp_set_type(request, "text/html; charset=utf-8"),
+    ESP_RETURN_ON_ERROR(httpd_resp_set_type(request, content_type),
                         TAG, "Failed to set control page content type");
     ESP_RETURN_ON_ERROR(httpd_resp_set_hdr(request, "Content-Encoding", "gzip"),
                         TAG, "Failed to set control page compression header");
@@ -86,9 +101,38 @@ static esp_err_t index_handler(httpd_req_t *request)
                         TAG, "Failed to set control page cache header");
     ESP_RETURN_ON_ERROR(httpd_resp_set_hdr(request, "Connection", "close"),
                         TAG, "Failed to set page connection header");
-    const size_t page_length = (size_t)(index_html_gz_end - index_html_gz_start);
     return finish_http_response(request,
-        httpd_resp_send(request, (const char *)index_html_gz_start, page_length));
+        httpd_resp_send(request, (const char *)start, (size_t)(end - start)));
+}
+
+static esp_err_t index_handler(httpd_req_t *request)
+{
+    return send_asset(request, index_html_gz_start, index_html_gz_end, "text/html; charset=utf-8");
+}
+
+static esp_err_t styles_handler(httpd_req_t *request)
+{
+    return send_asset(request, styles_css_gz_start, styles_css_gz_end, "text/css; charset=utf-8");
+}
+
+static esp_err_t script_handler(httpd_req_t *request)
+{
+    const struct { const char *uri; const uint8_t *start; const uint8_t *end; } scripts[] = {
+        { "/app.js", app_js_gz_start, app_js_gz_end },
+        { "/servo.js", servo_js_gz_start, servo_js_gz_end },
+        { "/cam.js", cam_js_gz_start, cam_js_gz_end },
+        { "/log.js", log_js_gz_start, log_js_gz_end },
+        { "/connection.js", connection_js_gz_start, connection_js_gz_end },
+    };
+    const size_t path_length = strcspn(request->uri, "?");
+    for (size_t i = 0; i < sizeof(scripts) / sizeof(scripts[0]); i++) {
+        if (strlen(scripts[i].uri) == path_length &&
+            strncmp(request->uri, scripts[i].uri, path_length) == 0) {
+            return send_asset(request, scripts[i].start, scripts[i].end,
+                              "application/javascript; charset=utf-8");
+        }
+    }
+    return httpd_resp_send_err(request, HTTPD_404_NOT_FOUND, "Script not found");
 }
 
 static esp_err_t send_error(httpd_req_t *request, const char *status, const char *message)
@@ -167,22 +211,26 @@ static void base_command_timeout_callback(TimerHandle_t timer)
     }
 }
 
-static esp_err_t get_base_handler(httpd_req_t *request)
+static esp_err_t get_servo_handler(httpd_req_t *request)
 {
-    int angle_percent;
-    const esp_err_t err = servo_get_angle_percent(&angle_percent);
+    int base_angle;
+    xSemaphoreTake(base_control_mutex, portMAX_DELAY);
+    const esp_err_t err = servo_get_angle_percent(&base_angle);
+    const int tilt_angle = tilt_angle_percent;
+    xSemaphoreGive(base_control_mutex);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to read base servo command: %s", esp_err_to_name(err));
-        return send_error(request, "500 Internal Server Error", "{\"error\":\"Failed to read base servo command.\"}");
+        return send_error(request, "500 Internal Server Error", "{\"error\":\"Failed to read servo state.\"}");
     }
 
-    char response[32];
-    const int response_length = snprintf(response, sizeof(response), "{\"angle_percent\":%d}", angle_percent);
+    char response[80];
+    const int response_length = snprintf(response, sizeof(response),
+        "{\"base_angle_percent\":%d,\"tilt_angle_percent\":%d}", base_angle, tilt_angle);
     if (response_length < 0 || (size_t)response_length >= sizeof(response)) {
         return send_error(request, "500 Internal Server Error", "{\"error\":\"Failed to format base command.\"}");
     }
 
     httpd_resp_set_type(request, "application/json");
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
     httpd_resp_set_hdr(request, "Connection", "close");
     return finish_http_response(request, httpd_resp_send(request, response, response_length));
 }
@@ -206,6 +254,13 @@ static esp_err_t http_socket_open(httpd_handle_t handle, int fd)
         return ESP_FAIL;
     }
     return ESP_OK;
+}
+
+static esp_err_t send_axis_angle(httpd_req_t *request, const char *axis, int angle)
+{
+    char response[64];
+    snprintf(response, sizeof(response), "{\"axis\":\"%s\",\"angle_percent\":%d}", axis, angle);
+    return send_control_message(request, response);
 }
 
 static void control_socket_close(httpd_handle_t handle, int fd)
@@ -248,7 +303,8 @@ static esp_err_t control_handler(httpd_req_t *request)
             httpd_sess_trigger_close(server, previous_fd);
         }
         if (err != ESP_OK) return ESP_FAIL;
-        return send_control_message(request, "{\"angle_percent\":0}");
+        // The page reads both initial values from GET /api/servo after connecting.
+        return ESP_OK;
     }
 
     httpd_ws_frame_t frame = {0};
@@ -263,10 +319,19 @@ static esp_err_t control_handler(httpd_req_t *request)
     ESP_RETURN_ON_ERROR(httpd_ws_recv_frame(request, &frame, REQUEST_BODY_MAX_LENGTH),
                         TAG, "Could not read control command");
     body[frame.len] = '\0';
+    // Axis-tagged commands: base:-5 or tilt:10. Bare numbers remain base commands.
+    const char *axis = "base";
+    const char *value = (const char *)body;
+    if (strncmp(value, "base:", 5) == 0) {
+        value += 5;
+    } else if (strncmp(value, "tilt:", 5) == 0) {
+        axis = "tilt";
+        value += 5;
+    }
     errno = 0;
     char *end = NULL;
-    const long angle_percent = strtol((const char *)body, &end, 10);
-    if (end == (char *)body || errno == ERANGE || end != (char *)body + frame.len ||
+    const long angle_percent = strtol(value, &end, 10);
+    if (end == value || errno == ERANGE || end != (char *)body + frame.len ||
         angle_percent < -100 || angle_percent > 100) {
         return send_control_message(request, "{\"error\":\"Angle percent must be a whole number from -100 to 100.\"}");
     }
@@ -275,6 +340,15 @@ static esp_err_t control_handler(httpd_req_t *request)
     if (controller_fd != fd) {
         xSemaphoreGive(base_control_mutex);
         return ESP_FAIL;
+    }
+    if (strcmp(axis, "tilt") == 0) {
+        const esp_err_t err = servo_set_tilt_angle_percent((int)angle_percent);
+        if (err == ESP_OK) tilt_angle_percent = (int)angle_percent;
+        xSemaphoreGive(base_control_mutex);
+        if (err != ESP_OK) {
+            return send_control_message(request, "{\"error\":\"Could not apply tilt angle command.\"}");
+        }
+        return send_axis_angle(request, axis, (int)angle_percent);
     }
     int current_angle_percent;
     esp_err_t err = servo_get_angle_percent(&current_angle_percent);
@@ -298,9 +372,7 @@ static esp_err_t control_handler(httpd_req_t *request)
         return send_control_message(request, "{\"error\":\"Could not apply base angle command.\"}");
     }
     if (angle_percent != current_angle_percent) ESP_LOGI(TAG, "Base angle command: %ld%%", angle_percent);
-    char response[32];
-    snprintf(response, sizeof(response), "{\"angle_percent\":%ld}", angle_percent);
-    return send_control_message(request, response);
+    return send_axis_angle(request, axis, (int)angle_percent);
 }
 
 #if CONFIG_CAM_ENABLE
@@ -622,6 +694,8 @@ esp_err_t web_ui_start(void)
     }
 
     httpd_config_t server_config = HTTPD_DEFAULT_CONFIG();
+    // HTML, CSS, five scripts, base status, and the control WebSocket.
+    server_config.max_uri_handlers = 9;
     // Both HTTP servers share LWIP_MAX_SOCKETS; leave room for their internal sockets.
     server_config.max_open_sockets = 3;
     server_config.lru_purge_enable = false;
@@ -638,10 +712,20 @@ esp_err_t web_ui_start(void)
         .method = HTTP_GET,
         .handler = index_handler,
     };
-    const httpd_uri_t get_base_uri = {
-        .uri = "/api/base",
+    const httpd_uri_t get_servo_uri = {
+        .uri = "/api/servo",
         .method = HTTP_GET,
-        .handler = get_base_handler,
+        .handler = get_servo_handler,
+    };
+    const httpd_uri_t styles_uri = {
+        .uri = "/styles.css",
+        .method = HTTP_GET,
+        .handler = styles_handler,
+    };
+    const httpd_uri_t script_uri = {
+        .uri = "/app.js",
+        .method = HTTP_GET,
+        .handler = script_handler,
     };
     const httpd_uri_t control_uri = {
         .uri = "/control",
@@ -650,7 +734,18 @@ esp_err_t web_ui_start(void)
         .is_websocket = true,
     };
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &index_uri), TAG, "Control page route registration failed");
-    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &get_base_uri), TAG, "Base read route registration failed");
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &styles_uri), TAG, "Styles route registration failed");
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &script_uri), TAG, "Script route registration failed");
+    const char *module_paths[] = { "/servo.js", "/cam.js", "/log.js", "/connection.js" };
+    for (size_t i = 0; i < sizeof(module_paths) / sizeof(module_paths[0]); i++) {
+        const httpd_uri_t module_uri = {
+            .uri = module_paths[i],
+            .method = HTTP_GET,
+            .handler = script_handler,
+        };
+        ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &module_uri), TAG, "Module route registration failed");
+    }
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &get_servo_uri), TAG, "Servo read route registration failed");
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &control_uri), TAG, "Base control route registration failed");
     ESP_LOGI(TAG, "HTTP control server started on port %d", server_config.server_port);
 

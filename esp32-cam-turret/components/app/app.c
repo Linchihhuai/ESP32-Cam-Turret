@@ -52,6 +52,7 @@ esp_err_t app_start(void)
 #endif
     ESP_RETURN_ON_ERROR(servo_init((gpio_num_t)CONFIG_APP_BASE_SERVO_GPIO, (gpio_num_t)CONFIG_APP_TILT_SERVO_GPIO), TAG, "Servo initialization failed");
     ESP_RETURN_ON_ERROR(servo_set_angle_percent(0), TAG, "Servo neutral command failed");
+    ESP_RETURN_ON_ERROR(servo_set_tilt_angle_percent(0), TAG, "Tilt center command failed");
 #if CONFIG_CAM_ENABLE
     ESP_LOGI(TAG, "Camera initialization is deferred until its separate stream is requested");
 #else

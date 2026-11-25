@@ -4,7 +4,16 @@ const fs = require("fs");
 const vm = require("vm");
 
 const html = fs.readFileSync("components/web_ui/index.html", "utf8");
-const script = html.split("<script>")[1].split("</script>")[0];
+assert(html.includes('<link rel="stylesheet" href="styles.css">'));
+assert(html.includes('<script src="app.js"></script>'));
+const scriptNames = [...html.matchAll(/<script src="([^"]+)"><\/script>/g)].map(match => match[1]);
+assert.deepStrictEqual(scriptNames, ["log.js", "connection.js", "servo.js", "cam.js", "app.js"]);
+const scripts = scriptNames.map(name => fs.readFileSync(`components/web_ui/${name}`, "utf8"));
+for (const name of ["index.html", "styles.css", ...scriptNames]) {
+  const file = `components/web_ui/${name}`;
+  assert.deepStrictEqual(require("zlib").gunzipSync(fs.readFileSync(`${file}.gz`)),
+    fs.readFileSync(file), `${name}: embedded asset must match its source`);
+}
 
 function setup() {
   let now = 0;
@@ -13,7 +22,11 @@ function setup() {
   class Element {
     constructor() { this.handlers = {}; this.attributes = {}; this.children = []; }
     addEventListener(name, callback) { (this.handlers[name] ||= []).push(callback); }
-    emit(name, event = {}) { for (const fn of this.handlers[name] || []) fn(event); }
+    emit(name, event = {}) {
+      for (const fn of this.handlers[name] || []) {
+        fn({ type: name, currentTarget: this, preventDefault() {}, ...event });
+      }
+    }
     setAttribute(name, value) { this.attributes[name] = value; }
     removeAttribute(name) { delete this.attributes[name]; }
     hasAttribute(name) { return name in this.attributes; }
@@ -26,11 +39,14 @@ function setup() {
     replaceChildren() { this.children = []; }
   }
   const elements = new Map();
-  const buttons = ["left", "right"].map(direction => {
+  const buttons = [...html.matchAll(/<button\b[^>]*data-axis="([^"]+)"[^>]*data-direction="([^"]+)"[^>]*data-angle-percent="([^"]+)"[^>]*>/g)].map(match => {
     const button = new Element();
-    button.dataset = { direction };
+    button.dataset = { axis: match[1], direction: match[2], anglePercent: match[3],
+      mode: match[0].includes('data-mode="step"') ? "step" : undefined };
     return button;
-  });
+  }).sort((a, b) => ["left", "right", "up", "down"].indexOf(a.dataset.direction) -
+                   ["left", "right", "up", "down"].indexOf(b.dataset.direction));
+  assert.equal(buttons.length, 4, "all directions must declare their axis and angle");
   const document = new Element();
   document.hidden = false;
   document.getElementById = id => {
@@ -46,21 +62,33 @@ function setup() {
     return nextTimer;
   };
   window.clearTimeout = id => timers.delete(id);
+  const requests = [];
+  const fetch = (url, options) => new Promise(resolve => requests.push({ url, options, resolve }));
+  async function replyState(state = { base_angle_percent: 0, tilt_angle_percent: 0 }, index = requests.length - 1, ok = true) {
+    assert.equal(requests[index].url, "/api/servo");
+    assert.equal(requests[index].options.cache, "no-store");
+    requests[index].resolve({ ok, status: ok ? 200 : 500, json: async () => state });
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+  }
   class Socket extends Element {
     static OPEN = 1;
     static connections = [];
     constructor(url) { super(); this.url = url; this.readyState = 0; this.sent = []; Socket.connections.push(this); }
     send(data) { assert.equal(this.readyState, Socket.OPEN); this.sent.push(data); }
     close() { this.readyState = 2; }
-    open() { this.readyState = 1; this.emit("open"); }
+    async open(autoReply = true) {
+      this.readyState = 1;
+      this.emit("open");
+      if (autoReply) await replyState();
+    }
     finishClose(code = 1006) { this.readyState = 3; this.emit("close", { code }); }
     message(value) { this.emit("message", { data: JSON.stringify(value) }); }
   }
-  const context = vm.createContext({ document, window, WebSocket: Socket, Date, Intl });
-  vm.runInContext(script, context);
+  const context = vm.createContext({ document, window, WebSocket: Socket, Date, Intl, fetch });
+  scripts.forEach((script, index) => vm.runInContext(script, context, { filename: scriptNames[index] }));
   const logs = [];
   context.recordLog = text => logs.push(text);
-  vm.runInContext("addLog = recordLog;", context);
+  vm.runInContext("log.add = recordLog;", context);
   function advance(ms) {
     const end = now + ms;
     while (true) {
@@ -74,13 +102,14 @@ function setup() {
   }
   function press(button = buttons[1]) { button.emit("pointerdown", { button: 0, pointerId: 1, preventDefault() {} }); }
   function release(button = buttons[1]) { button.emit("pointerup"); }
-  return { document, window, buttons, elements, Socket, logs, timers, advance, press, release };
+  return { document, window, buttons, elements, Socket, logs, timers, advance, press, release, requests, replyState };
 }
 
+(async () => {
 {
   const app = setup();
   const socket = app.Socket.connections[0];
-  socket.open();
+  await socket.open();
   socket.finishClose(1008);
   app.advance(5000);
   app.document.hidden = true;
@@ -93,10 +122,10 @@ function setup() {
 {
   const app = setup();
   const socket = app.Socket.connections[0];
-  socket.open();
+  await socket.open();
   for (let i = 0; i < 3; i++) { app.press(); app.release(); }
   // All presses and stops are sent before ANY acknowledgement arrives.
-  assert.deepStrictEqual(socket.sent, ["0", "10", "0", "10", "0", "10", "0"]);
+  assert.deepStrictEqual(socket.sent, ["base:0", "base:10", "base:0", "base:10", "base:0", "base:10", "base:0"]);
   assert.equal(app.timers.size, 0, "movement must not depend on a browser timer");
   assert(!app.logs.some(text => text.includes("Stop requested")));
   socket.message({ angle_percent: 10 });
@@ -108,39 +137,39 @@ function setup() {
 {
   const app = setup();
   const socket = app.Socket.connections[0];
-  socket.open();
+  await socket.open();
   const button = app.buttons[1];
   button.emit("keydown", { key: "Enter", repeat: false, preventDefault() {} });
   for (let i = 0; i < 30; i++) button.emit("keydown", { key: "Enter", repeat: true, preventDefault() {} });
-  assert.deepStrictEqual(socket.sent, ["0", "10"]);
+  assert.deepStrictEqual(socket.sent, ["base:0", "base:10"]);
   socket.message({ angle_percent: 0, reason: "motion_limit" });
   assert.equal(app.elements.get("base-value").textContent, "Stopped");
   button.emit("keydown", { key: "Enter", repeat: true, preventDefault() {} });
-  assert.deepStrictEqual(socket.sent, ["0", "10"], "key repeat must not restart motion after the limit");
+  assert.deepStrictEqual(socket.sent, ["base:0", "base:10"], "key repeat must not restart motion after the limit");
   button.emit("keyup", { key: "Enter" });
   app.press();
-  assert.equal(socket.sent.at(-1), "10");
+  assert.equal(socket.sent.at(-1), "base:10");
 }
 
 {
   const app = setup();
   const old = app.Socket.connections[0];
-  old.open();
+  await old.open();
   app.press();
   old.finishClose();
   assert(app.buttons.every(button => button.disabled));
   app.advance(1000);
   const next = app.Socket.connections[1];
-  next.open();
-  assert.deepStrictEqual(next.sent, ["0"], "reconnection must not replay movement");
+  await next.open();
+  assert.deepStrictEqual(next.sent, ["base:0"], "reconnection must not replay movement");
   old.message({ angle_percent: 10 });
-  assert.equal(app.elements.get("base-value").textContent, "Disconnected");
+  assert.equal(app.elements.get("base-value").textContent, "Stopped");
 }
 
 {
   const app = setup();
   const socket = app.Socket.connections[0];
-  socket.open();
+  await socket.open();
   const toggle = app.elements.get("camera-toggle");
   const image = app.elements.get("camera-stream");
   toggle.emit("click");
@@ -158,7 +187,7 @@ function setup() {
   assert(app.elements.get("camera-status").textContent.includes("19.6 FPS"));
   app.press();
   app.release();
-  assert.deepStrictEqual(socket.sent.slice(-2), ["10", "0"], "stream statistics must not delay control");
+  assert.deepStrictEqual(socket.sent.slice(-2), ["base:10", "base:0"], "stream statistics must not delay control");
   socket.message({ camera: "ended", id: "old-stream" });
   assert.equal(app.timers.size, 0, "old stream notices must not reconnect the current stream");
   socket.message({ camera: "ended", id: firstId });
@@ -176,7 +205,7 @@ function setup() {
   app.press();
   app.document.hidden = true;
   app.document.emit("visibilitychange");
-  assert.equal(socket.sent.at(-1), "0", "hiding the page must send stop");
+  assert.equal(socket.sent.at(-1), "base:0", "hiding the page must send stop");
   assert.equal(socket.readyState, 2);
   assert.equal(app.timers.size, 0);
   assert(!image.hasAttribute("src"));
@@ -184,7 +213,7 @@ function setup() {
   app.document.emit("visibilitychange");
   assert.equal(app.Socket.connections.length, 2);
   assert(!image.hasAttribute("src"), "camera must wait until control is connected again");
-  app.Socket.connections[1].open();
+  await app.Socket.connections[1].open();
   assert(image.src.includes(":81/stream?id="));
 }
 
@@ -195,18 +224,86 @@ function setup() {
   const image = app.elements.get("camera-stream");
   toggle.emit("click");
   assert(!image.hasAttribute("src"), "do not start camera without a live control connection");
-  socket.open();
+  await socket.open();
   assert(image.src.includes(":81/stream?id="));
   socket.finishClose();
   assert(!image.hasAttribute("src"));
   app.advance(1000);
   const next = app.Socket.connections[1];
-  next.open();
+  await next.open();
   assert(image.src.includes(":81/stream?id="));
-  assert.deepStrictEqual(next.sent, ["0"]);
+  assert.deepStrictEqual(next.sent, ["base:0"]);
   next.finishClose(1008);
   app.advance(5000);
   assert(!image.hasAttribute("src"), "another controller must also release the camera");
 }
 
-console.log("PASS: immediate controls, motion limit, stream stats, ended-stream retry, stale notices, hidden-page cleanup, reconnect");
+{
+  const app = setup();
+  const socket = app.Socket.connections[0];
+  const up = app.buttons[2];
+  const down = app.buttons[3];
+  await socket.open(false);
+  app.press(up);
+  assert.deepStrictEqual(socket.sent, ["base:0"], "tilt waits for its initial target");
+  await app.replyState({ base_angle_percent: 0, tilt_angle_percent: 20 });
+  app.press();
+  app.press(up);
+  app.release(up);
+  assert.deepStrictEqual(socket.sent.slice(-2), ["base:10", "tilt:25"], "tilt release must not stop or recenter either axis");
+  socket.message({ axis: "tilt", angle_percent: 25 });
+  assert.equal(app.elements.get("tilt-value").textContent, "25%");
+  down.emit("keydown", { key: "Enter", repeat: false });
+  down.emit("keydown", { key: "Enter", repeat: true });
+  down.emit("keyup", { key: "Enter" });
+  assert.equal(socket.sent.at(-1), "tilt:20");
+  for (let i = 0; i < 25; i++) app.press(up);
+  assert.equal(socket.sent.at(-1), "tilt:100", "tilt must clamp to the command range");
+  socket.message({ axis: "tilt", angle_percent: 25 });
+  assert.equal(app.elements.get("tilt-value").textContent, "25%", "stale acknowledgements must not change the displayed target");
+  app.window.emit("blur");
+  assert.equal(socket.sent.at(-1), "base:0", "focus loss stops the base without recentering tilt");
+  socket.finishClose();
+  app.advance(1000);
+  const next = app.Socket.connections[1];
+  await next.open(false);
+  assert(up.disabled);
+  await app.replyState({ base_angle_percent: 0, tilt_angle_percent: 100 });
+  assert(!up.disabled);
+  app.press(down);
+  assert.deepStrictEqual(next.sent, ["base:0", "tilt:95"], "reconnection resumes from the server tilt target");
+}
+
+{
+  const app = setup();
+  const old = app.Socket.connections[0];
+  await old.open(false);
+  assert(app.buttons.every(button => button.disabled));
+  old.finishClose();
+  app.advance(1000);
+  const next = app.Socket.connections[1];
+  await next.open(false);
+  await app.replyState({ base_angle_percent: 0, tilt_angle_percent: 80 }, 0);
+  assert(app.buttons.every(button => button.disabled), "old HTTP responses cannot initialize a new connection");
+  await app.replyState({ base_angle_percent: 0, tilt_angle_percent: -20 }, 1);
+  assert.equal(app.elements.get("tilt-value").textContent, "-20%");
+  assert(app.buttons.every(button => !button.disabled));
+}
+for (const [state, ok] of [[{ base_angle_percent: 0 }, true], [{ base_angle_percent: 101, tilt_angle_percent: 0 }, true], [{}, false]]) {
+  const app = setup();
+  const socket = app.Socket.connections[0];
+  await socket.open(false);
+  await app.replyState(state, 0, ok);
+  assert(app.buttons.every(button => button.disabled), "invalid snapshots must not enable controls");
+  assert.equal(socket.readyState, 2, "failed snapshots close the connection for recovery");
+}
+{
+  const app = setup();
+  await app.Socket.connections[0].open(false);
+  app.document.hidden = true;
+  app.document.emit("visibilitychange");
+  await app.replyState();
+  assert(app.buttons.every(button => button.disabled), "late HTTP response must not enable a hidden page");
+}
+console.log("PASS: combined servo snapshots, stale/error responses, controls, motion limit, camera recovery");
+})().catch(error => { console.error(error); process.exitCode = 1; });
