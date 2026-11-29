@@ -1,12 +1,21 @@
 function createServo({ sendCommand, addLog, onSyncError }) {
   const directionButtons = [...document.querySelectorAll('.direction-button[data-axis]')];
-  const activeAngles = { base: 0, tilt: null };
+  const axes = { base: ["left", "right"], tilt: ["up", "down"] };
+  const activeAngles = { base: 0, tilt: 0 };
+  const positionalAxes = { tilt: { min: -50, max: 50, step: 2, interval: 50 } };
+  const heldButtons = {};
+  const repeatTimers = {};
+  const pendingTargets = {};
   let connected = false;
   let ready = false;
   let syncGeneration = 0;
-  function renderBaseAnglePercent(anglePercent) {
-    document.getElementById("base-value").textContent =
-      anglePercent < 0 ? "Turning left" : anglePercent > 0 ? "Turning right" : "Stopped";
+  function renderAxis(axis, anglePercent) {
+    if (positionalAxes[axis]) {
+      document.getElementById(`${axis}-value`).textContent = `Target ${anglePercent}%`;
+      return;
+    }
+    document.getElementById(`${axis}-value`).textContent = anglePercent === 0
+      ? "Stopped" : `Turning ${axes[axis][anglePercent < 0 ? 0 : 1]}`;
   }
 
   function enableControls(enabled) {
@@ -19,30 +28,55 @@ function createServo({ sendCommand, addLog, onSyncError }) {
     if (activeAngles[axis] === anglePercent) return;
     if (!sendCommand(`${axis}:${anglePercent}`)) return;
     activeAngles[axis] = anglePercent;
+    if (positionalAxes[axis]) pendingTargets[axis] = true;
     if (anglePercent !== 0) addLog(`${axis} command ${anglePercent}% requested.`);
   }
-  function stopBaseDrive() { setAxisAnglePercent("base", 0); }
+  function stopAxis(axis) {
+    window.clearTimeout(repeatTimers[axis]);
+    delete repeatTimers[axis];
+    delete heldButtons[axis];
+    if (!positionalAxes[axis]) setAxisAnglePercent(axis, 0);
+  }
+  function stop() {
+    Object.keys(axes).forEach(stopAxis);
+  }
+  function advancePosition(axis) {
+    const button = heldButtons[axis];
+    if (!button || !connected || !ready) return;
+    const config = positionalAxes[axis];
+    if (!pendingTargets[axis]) {
+      const target = Math.max(config.min, Math.min(config.max,
+        activeAngles[axis] + Math.sign(Number(button.dataset.anglePercent)) * config.step));
+      if (target === activeAngles[axis]) return;
+      setAxisAnglePercent(axis, target);
+    }
+    repeatTimers[axis] = window.setTimeout(() => advancePosition(axis), config.interval);
+  }
   async function onConnect() {
     connected = true;
     ready = false;
     const generation = ++syncGeneration;
-    activeAngles.base = 0;
-    activeAngles.tilt = null;
-    sendCommand("base:0");
+    Object.keys(axes).forEach(axis => {
+      window.clearTimeout(repeatTimers[axis]);
+      delete heldButtons[axis];
+      delete pendingTargets[axis];
+      activeAngles[axis] = 0;
+      if (!positionalAxes[axis]) sendCommand(`${axis}:0`);
+    });
     enableControls(false);
     try {
       const response = await fetch("/api/servo", { cache: "no-store" });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const state = await response.json();
       if (!connected || generation !== syncGeneration) return;
-      const { base_angle_percent: base, tilt_angle_percent: tilt } = state;
-      if (![base, tilt].every(value => Number.isInteger(value) && value >= -100 && value <= 100)) {
+      if (!Object.keys(axes).every(axis => Number.isInteger(state[`${axis}_angle_percent`]) &&
+          Math.abs(state[`${axis}_angle_percent`]) <= 100)) {
         throw new Error("Invalid servo state");
       }
-      activeAngles.base = base;
-      activeAngles.tilt = tilt;
-      renderBaseAnglePercent(base);
-      document.getElementById("tilt-value").textContent = `${tilt}%`;
+      Object.keys(axes).forEach(axis => {
+        activeAngles[axis] = state[`${axis}_angle_percent`];
+        renderAxis(axis, activeAngles[axis]);
+      });
       ready = true;
       enableControls(true);
     } catch (error) {
@@ -53,36 +87,37 @@ function createServo({ sendCommand, addLog, onSyncError }) {
   }
   function onDisconnect() {
     connected = false;
+    stop();
     ready = false;
     ++syncGeneration;
-    activeAngles.base = 0;
-    activeAngles.tilt = null;
+    Object.keys(axes).forEach(axis => {
+      activeAngles[axis] = 0;
+      document.getElementById(`${axis}-value`).textContent = "Disconnected";
+    });
     enableControls(false);
-    document.getElementById("base-value").textContent = "Disconnected";
-    document.getElementById("tilt-value").textContent = "Disconnected";
   }
   function handleMessage(result) {
     if (result.error) throw new Error(result.error);
     if (!ready) return;
     const axis = result.axis ?? "base";
-    if (!["base", "tilt"].includes(axis) || !Number.isInteger(result.angle_percent) ||
+    if (!Object.hasOwn(axes, axis) || !Number.isInteger(result.angle_percent) ||
         result.angle_percent < -100 || result.angle_percent > 100) {
       throw new Error("Invalid servo acknowledgement");
     }
     if (result.reason === "motion_limit") {
       activeAngles[axis] = 0;
-      addLog("10-second motion limit reached; release and press again.");
+      addLog(`${axis}: 10-second motion limit reached; release and press again.`);
     }
     // Ignore acknowledgements for a direction already released or changed.
     if (result.angle_percent !== activeAngles[axis]) return;
-    if (axis === "base") renderBaseAnglePercent(result.angle_percent);
-    else document.getElementById("tilt-value").textContent = `${result.angle_percent}%`;
+    delete pendingTargets[axis];
+    renderAxis(axis, result.angle_percent);
     if (result.angle_percent !== 0) addLog(`${axis} angle command ${result.angle_percent}% confirmed.`);
   }
 
   function handleDirectionInput(event) {
     const button = event.currentTarget;
-    const { axis, mode, anglePercent } = button.dataset;
+    const { axis, anglePercent } = button.dataset;
     const pressed = event.type === "pointerdown" || event.type === "keydown";
     if (event.type.startsWith("key")) {
       if (event.key !== " " && event.key !== "Enter") return;
@@ -93,10 +128,16 @@ function createServo({ sendCommand, addLog, onSyncError }) {
       if (button.disabled || (event.type === "pointerdown" && event.button !== 0)) return;
       event.preventDefault();
       if (event.type === "pointerdown") button.setPointerCapture(event.pointerId);
-      const target = Number(anglePercent) + (mode === "step" ? activeAngles[axis] : 0);
+      stopAxis(axis);
+      heldButtons[axis] = button;
+      if (positionalAxes[axis]) {
+        advancePosition(axis);
+        return;
+      }
+      const target = Number(anglePercent);
       setAxisAnglePercent(axis, Math.max(-100, Math.min(100, target)));
-    } else if (mode !== "step") {
-      setAxisAnglePercent(axis, 0);
+    } else if (heldButtons[axis] === button) {
+      stopAxis(axis);
     }
   }
 
@@ -108,9 +149,10 @@ function createServo({ sendCommand, addLog, onSyncError }) {
 
   enableControls(false);
   function disable() {
+    stop();
     ready = false;
     ++syncGeneration;
     enableControls(false);
   }
-  return { onConnect, onDisconnect, handleMessage, stop: stopBaseDrive, disable };
+  return { onConnect, onDisconnect, handleMessage, stop, disable };
 }

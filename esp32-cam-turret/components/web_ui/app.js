@@ -31,10 +31,9 @@ const servo = createServo({ sendCommand: connection.send, addLog, onSyncError: c
 const camera = createCamera({ isPageActive, isConnected: connection.isConnected });
 
 function pausePage() {
-  servo.stop();
+  servo.disable();
   camera.pause("Camera paused while page is hidden.");
   connection.close();
-  servo.disable();
 }
 
 function resumePage() {

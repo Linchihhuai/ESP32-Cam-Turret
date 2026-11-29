@@ -29,7 +29,7 @@
       <div>
         <p class="eyebrow">Two-axis control</p>
         <h1 id="page-title">Turret control</h1>
-        <p class="subtitle">Hold left or right to turn. Press up or down to adjust tilt.</p>
+        <p class="subtitle">Hold a direction to move. Release to stop; tilt holds its position.</p>
       </div>
     </section>
 
@@ -67,7 +67,7 @@
 
         <div class="control-area">
           <div class="direction-pad" role="group" aria-label="Turret direction controls">
-            <button class="direction-button" type="button" data-axis="tilt" data-direction="up" data-angle-percent="5" data-mode="step" disabled aria-label="Tilt up by 5 percent">
+            <button class="direction-button" type="button" data-axis="tilt" data-direction="up" data-angle-percent="-5" disabled aria-label="Turn tilt up">
               <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 15V5m0 0L5.5 9.5M10 5l4.5 4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
             <button class="direction-button" type="button" data-axis="base" data-direction="left" data-angle-percent="-5" aria-label="Turn base left">
@@ -77,14 +77,14 @@
             <button class="direction-button" type="button" data-axis="base" data-direction="right" data-angle-percent="10" aria-label="Turn base right">
               <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M5 10h10m0 0-4.5-4.5M15 10l-4.5 4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
-            <button class="direction-button" type="button" data-axis="tilt" data-direction="down" data-angle-percent="-5" data-mode="step" disabled aria-label="Tilt down by 5 percent">
+            <button class="direction-button" type="button" data-axis="tilt" data-direction="down" data-angle-percent="5" disabled aria-label="Turn tilt down">
               <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 5v10m0 0 4.5-4.5M10 15l-4.5-4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
           </div>
         </div>
         <div class="control-legend">
           <span><strong>HOLD LEFT / RIGHT</strong>&nbsp; Release to stop</span>
-          <span><strong>UP / DOWN</strong>&nbsp; 5% per press · holds position</span>
+          <span><strong>HOLD UP / DOWN</strong>&nbsp; Release to hold position</span>
         </div>
       </section>
 
@@ -107,7 +107,7 @@
             </span>
             <div class="mode-copy">
               <strong>Base and tilt control</strong>
-              <span>Hold left or right to rotate; releasing stops the base. Press up or down to adjust the tilt target.</span>
+              <span>Hold left or right to rotate the base; hold up or down to move the tilt. Release to stop the base or hold the tilt position.</span>
             </div>
           </div>
         </div>

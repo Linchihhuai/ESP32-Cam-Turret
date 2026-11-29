@@ -245,33 +245,56 @@ function setup() {
   const down = app.buttons[3];
   await socket.open(false);
   app.press(up);
-  assert.deepStrictEqual(socket.sent, ["base:0"], "tilt waits for its initial target");
-  await app.replyState({ base_angle_percent: 0, tilt_angle_percent: 20 });
+  assert.deepStrictEqual(socket.sent, ["base:0"]);
+  await app.replyState();
   app.press();
   app.press(up);
+  assert.equal(socket.sent.at(-1), "tilt:-2");
+  app.advance(200);
+  assert.equal(socket.sent.filter(x => x.startsWith("tilt:")).length, 1, "no backlog without acknowledgement");
+  socket.message({ axis: "tilt", angle_percent: -2 });
+  app.advance(50);
+  assert.equal(socket.sent.at(-1), "tilt:-4");
+  socket.message({ axis: "tilt", angle_percent: -4 });
+  assert.equal(app.elements.get("tilt-value").textContent, "Target -4%");
   app.release(up);
-  assert.deepStrictEqual(socket.sent.slice(-2), ["base:10", "tilt:25"], "tilt release must not stop or recenter either axis");
-  socket.message({ axis: "tilt", angle_percent: 25 });
-  assert.equal(app.elements.get("tilt-value").textContent, "25%");
-  down.emit("keydown", { key: "Enter", repeat: false });
-  down.emit("keydown", { key: "Enter", repeat: true });
-  down.emit("keyup", { key: "Enter" });
-  assert.equal(socket.sent.at(-1), "tilt:20");
-  for (let i = 0; i < 25; i++) app.press(up);
-  assert.equal(socket.sent.at(-1), "tilt:100", "tilt must clamp to the command range");
-  socket.message({ axis: "tilt", angle_percent: 25 });
-  assert.equal(app.elements.get("tilt-value").textContent, "25%", "stale acknowledgements must not change the displayed target");
+  const releasedCount = socket.sent.length;
+  app.advance(500);
+  assert.equal(socket.sent.length, releasedCount, "release holds target without recentering or stopping base");
+  app.press(down);
+  assert.equal(socket.sent.at(-1), "tilt:-2", "down advances from last target");
+  socket.message({ axis: "tilt", angle_percent: -2 });
   app.window.emit("blur");
-  assert.equal(socket.sent.at(-1), "base:0", "focus loss stops the base without recentering tilt");
+  assert.equal(socket.sent.at(-1), "base:0");
+  const blurredCount = socket.sent.length;
+  app.advance(500);
+  assert.equal(socket.sent.length, blurredCount, "focus loss cancels tilt updates");
+  app.press(up);
+  socket.message({ axis: "tilt", angle_percent: -4 });
+  app.document.hidden = true;
+  app.document.emit("visibilitychange");
+  assert.equal(app.timers.size, 0, "hidden page cancels position updates");
   socket.finishClose();
-  app.advance(1000);
+  app.document.hidden = false;
+  app.document.emit("visibilitychange");
   const next = app.Socket.connections[1];
   await next.open(false);
-  assert(up.disabled);
-  await app.replyState({ base_angle_percent: 0, tilt_angle_percent: 100 });
-  assert(!up.disabled);
+  await app.replyState({ base_angle_percent: 0, tilt_angle_percent: -4 });
+  assert.deepStrictEqual(next.sent, ["base:0"], "reconnect preserves tilt target without replaying hold");
+  app.press(up);
+  for (let value = -6; value >= -50; value -= 2) {
+    assert.equal(next.sent.at(-1), 'tilt:' + value);
+    next.message({ axis: "tilt", angle_percent: value });
+    app.advance(50);
+  }
+  assert.equal(next.sent.at(-1), "tilt:-50");
+  assert.equal(app.timers.size, 0, "limit stops further updates");
+  app.release(up);
   app.press(down);
-  assert.deepStrictEqual(next.sent, ["base:0", "tilt:95"], "reconnection resumes from the server tilt target");
+  assert.equal(next.sent.at(-1), "tilt:-48", "can move away from limit");
+  next.finishClose();
+  assert.equal(app.timers.size, 1, "only reconnect timer remains after disconnect");
+
 }
 
 {
@@ -286,7 +309,7 @@ function setup() {
   await app.replyState({ base_angle_percent: 0, tilt_angle_percent: 80 }, 0);
   assert(app.buttons.every(button => button.disabled), "old HTTP responses cannot initialize a new connection");
   await app.replyState({ base_angle_percent: 0, tilt_angle_percent: -20 }, 1);
-  assert.equal(app.elements.get("tilt-value").textContent, "-20%");
+  assert.equal(app.elements.get("tilt-value").textContent, "Target -20%");
   assert(app.buttons.every(button => !button.disabled));
 }
 for (const [state, ok] of [[{ base_angle_percent: 0 }, true], [{ base_angle_percent: 101, tilt_angle_percent: 0 }, true], [{}, false]]) {
