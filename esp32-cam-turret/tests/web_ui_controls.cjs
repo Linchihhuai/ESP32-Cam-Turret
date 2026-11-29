@@ -15,7 +15,7 @@ for (const name of ["index.html", "styles.css", ...scriptNames]) {
     fs.readFileSync(file), `${name}: embedded asset must match its source`);
 }
 
-function setup() {
+function setup({ autoPong = true } = {}) {
   let now = 0;
   let nextTimer = 0;
   const timers = new Map();
@@ -74,7 +74,7 @@ function setup() {
     static OPEN = 1;
     static connections = [];
     constructor(url) { super(); this.url = url; this.readyState = 0; this.sent = []; Socket.connections.push(this); }
-    send(data) { assert.equal(this.readyState, Socket.OPEN); this.sent.push(data); }
+    send(data) { assert.equal(this.readyState, Socket.OPEN); this.sent.push(data); if (data === "ping" && autoPong) window.setTimeout(() => this.message({ pong: true }), 0); }
     close() { this.readyState = 2; }
     async open(autoReply = true) {
       this.readyState = 1;
@@ -126,7 +126,7 @@ function setup() {
   for (let i = 0; i < 3; i++) { app.press(); app.release(); }
   // All presses and stops are sent before ANY acknowledgement arrives.
   assert.deepStrictEqual(socket.sent, ["base:0", "base:10", "base:0", "base:10", "base:0", "base:10", "base:0"]);
-  assert.equal(app.timers.size, 0, "movement must not depend on a browser timer");
+  assert.equal(app.timers.size, 1, "only connection heartbeat remains; base movement uses no timer");
   assert(!app.logs.some(text => text.includes("Stop requested")));
   socket.message({ angle_percent: 10 });
   assert(!app.logs.some(text => text.includes("confirmed")), "released motion must not be shown as current");
@@ -179,7 +179,7 @@ function setup() {
   app.advance(5000);
   assert.equal(image.src, first, "stream must stay connected instead of polling individual frames");
   image.emit("load");
-  assert.equal(app.timers.size, 0);
+  assert.equal(app.timers.size, 1);
   socket.message({ camera: "stats", id: firstId, fps: 19.6, frame_age_ms: 42 });
   assert(app.elements.get("camera-status").textContent.includes("19.6 FPS"));
   assert(app.elements.get("camera-status").textContent.includes("Frame age at ESP32 send: 42 ms"));
@@ -189,19 +189,19 @@ function setup() {
   app.release();
   assert.deepStrictEqual(socket.sent.slice(-2), ["base:10", "base:0"], "stream statistics must not delay control");
   socket.message({ camera: "ended", id: "old-stream" });
-  assert.equal(app.timers.size, 0, "old stream notices must not reconnect the current stream");
+  assert.equal(app.timers.size, 1, "old stream notices must not reconnect the current stream");
   socket.message({ camera: "ended", id: firstId });
-  assert.equal(app.timers.size, 1, "server closure must reconnect even if img emits no error");
+  assert.equal(app.timers.size, 2, "server closure must reconnect even if img emits no error");
   app.advance(1000);
   assert.notEqual(image.src, first);
   socket.message({ camera: "ended", id: firstId });
-  assert.equal(app.timers.size, 0);
+  assert.equal(app.timers.size, 1);
   toggle.emit("click");
   app.advance(5000);
   assert(!image.hasAttribute("src"), "Stop feed must cancel the next frame");
   toggle.emit("click");
   image.emit("error");
-  assert.equal(app.timers.size, 1);
+  assert.equal(app.timers.size, 2);
   app.press();
   app.document.hidden = true;
   app.document.emit("visibilitychange");
@@ -288,7 +288,7 @@ function setup() {
     app.advance(50);
   }
   assert.equal(next.sent.at(-1), "tilt:-50");
-  assert.equal(app.timers.size, 0, "limit stops further updates");
+  assert.equal(app.timers.size, 1, "only heartbeat remains at the position limit");
   app.release(up);
   app.press(down);
   assert.equal(next.sent.at(-1), "tilt:-48", "can move away from limit");
@@ -327,6 +327,53 @@ for (const [state, ok] of [[{ base_angle_percent: 0 }, true], [{ base_angle_perc
   app.document.emit("visibilitychange");
   await app.replyState();
   assert(app.buttons.every(button => button.disabled), "late HTTP response must not enable a hidden page");
+}
+
+{
+  const app = setup({ autoPong: false });
+  const old = app.Socket.connections[0];
+  await old.open();
+  app.press();
+  app.advance(5000);
+  assert.equal(old.sent.at(-1), "ping");
+  // Camera messages do not substitute for a reply on the control heartbeat.
+  old.message({ camera: "ended", id: "stale" });
+  app.advance(5000);
+  assert(app.buttons.every(button => button.disabled));
+  app.advance(1000);
+  const next = app.Socket.connections[1];
+  await next.open();
+  old.finishClose(1008);
+  old.message({ pong: true });
+  assert(app.buttons.every(button => !button.disabled), "late old events must not affect the new connection");
+  assert.deepStrictEqual(next.sent, ["base:0"], "recovery must never replay held motion");
+}
+{
+  const app = setup();
+  const old = app.Socket.connections[0];
+  app.advance(6000);
+  assert.equal(app.Socket.connections.length, 2, "hung connection attempts must retry");
+  old.finishClose();
+  await app.Socket.connections[1].open();
+  assert(app.buttons.every(button => !button.disabled));
+}
+{
+  const app = setup();
+  const old = app.Socket.connections[0];
+  await old.open(false);
+  app.advance(6000);
+  assert.equal(app.Socket.connections.length, 2, "hung servo snapshot must reconnect");
+  await app.Socket.connections[1].open(false);
+  await app.replyState({ base_angle_percent: 0, tilt_angle_percent: -12 }, 1);
+  await app.replyState({ base_angle_percent: 0, tilt_angle_percent: 30 }, 0);
+  assert.equal(app.elements.get("tilt-value").textContent, "Target -12%");
+}
+{
+  const app = setup();
+  await app.Socket.connections[0].open();
+  app.advance(30000);
+  assert.equal(app.Socket.connections.length, 1, "healthy idle connection stays open");
+  assert(app.buttons.every(button => !button.disabled));
 }
 console.log("PASS: combined servo snapshots, stale/error responses, controls, motion limit, camera recovery");
 })().catch(error => { console.error(error); process.exitCode = 1; });

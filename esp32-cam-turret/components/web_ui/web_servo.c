@@ -347,6 +347,12 @@ esp_err_t control_handler(httpd_req_t *request)
                         "Could not read control command");
     body[frame.len] = '\0';
 
+    // Application heartbeat checks the control connection without moving a servo.
+    if (frame.len == 4 && memcmp(body, "ping", 4) == 0)
+    {
+        return send_control_message(request, "{\"pong\":true}");
+    }
+
     // 2. Validate the command before accessing shared state.
     axis_control_t *axis;
     int command_percent;

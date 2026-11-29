@@ -9,6 +9,7 @@ function createServo({ sendCommand, addLog, onSyncError }) {
   let connected = false;
   let ready = false;
   let syncGeneration = 0;
+  let syncTimer = null;
   function renderAxis(axis, anglePercent) {
     if (positionalAxes[axis]) {
       document.getElementById(`${axis}-value`).textContent = `Target ${anglePercent}%`;
@@ -64,6 +65,13 @@ function createServo({ sendCommand, addLog, onSyncError }) {
       if (!positionalAxes[axis]) sendCommand(`${axis}:0`);
     });
     enableControls(false);
+    // A lost HTTP response must not leave every button disabled forever.
+    const syncTimeout = window.setTimeout(() => {
+      if (!connected || generation !== syncGeneration) return;
+      addLog("Servo state request timed out; reconnecting.");
+      onSyncError();
+    }, 5000);
+    syncTimer = syncTimeout;
     try {
       const response = await fetch("/api/servo", { cache: "no-store" });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -83,9 +91,12 @@ function createServo({ sendCommand, addLog, onSyncError }) {
       if (!connected || generation !== syncGeneration) return;
       addLog(`Servo state could not be loaded: ${error.message}`);
       onSyncError();
+    } finally {
+      window.clearTimeout(syncTimeout);
     }
   }
   function onDisconnect() {
+    window.clearTimeout(syncTimer);
     connected = false;
     stop();
     ready = false;
@@ -149,6 +160,7 @@ function createServo({ sendCommand, addLog, onSyncError }) {
 
   enableControls(false);
   function disable() {
+    window.clearTimeout(syncTimer);
     stop();
     ready = false;
     ++syncGeneration;
